@@ -20,18 +20,9 @@
      - 在无原生 wake 信号时自动切入 `PostPresent` 兜底；
      - 与帧率上限 / PLL 解耦，修复未休眠时仍向后偏移的问题；
      - 修复双缓冲 `FlipMeter` 的 `queuedDepth == 2` 误报，避免在原生 Anti-Lag 2 本来能压住的游戏里掉帧或周期性跳延迟。
-2. **5 项通用无损 DX12 性能/开销优化**
-   - `FlipMeterFG_Dx12.cpp`：合并并按资源去重入口/出口 `ResourceBarrier`，减少 eval 间的 `UAV↔COMMON` 排空。
-   - `input_common` + `FlipMeterSwapChain.cpp`：GPU 时间戳并入 `_gameCopies.list`（每帧减少 1 次 `ExecuteCommandLists`），未等待安全阀时复用 `doneBefore`。
-   - `OS_Dx12.cpp`：将 `SetComputeRootSignature` 提到 4-strip 循环外（8 → 1 次），移除 `NeuralAniso` 冗余重绑。
-   - `D3D12_Hooks.cpp`：`GetCmdListState()` 无锁 `thread_local` 1-slot 缓存。
-   - `IFeature_{Dx12,Vk,VkwDx12}.cpp`：每 30 帧一次的 `PROBE` 日志由 `LOG_INFO` 降级为 `LOG_DEBUG`。
-3. **如何在不分发缓存/NVIDIA DLL 的前提下用上 `d4r` RDNA 4 优化？**
-   - 用户先按官方 `countervolts/d4r` 安装流程在本地生成 `%LOCALAPPDATA%\d4r\nvxrt`；
-   - 再双击运行 [d4r-opt/apply_rdna4_opt.cmd](d4r-opt/apply_rdna4_opt.cmd)，脚本会**自动备份**并**在你本地**完成 0 像素差优化（支持 `-DryRun` 预览、`-NoPointerClamp` 激进选项与 `-Rollback` 一键回滚）。
-4. **可与望月 `dlssnr-amd.asi` 共存兼容**
+2. **可与望月 `dlssnr-amd.asi` 共存兼容**
    - 本版 `winmm.dll` 保留了完整的 ASI 插件加载能力，已在 DX12 下实测可与用户自行获取的望月 `dlssnr-amd.asi`（放入 `OptiScaler\plugins\`）及 `d4r` 4X MFG 正常共存。本仓库**不提供也不分发**任何 `dlssnr-amd` 二进制或模型权重（`.bin`），且此说明仅针对独立共存使用，与 `d4r` 上游无涉。
-5. **Vulkan DLSS-MFG 实验性支持（`v1.1.0` 新增）**
+3. **Vulkan DLSS-MFG 实验性支持（`v1.1.0` 新增）**
    - `v1.1.0` 随包附带去符号静态编译的 `VkLayer_nvxrt.dll`、`nvxrt-scan.exe` 及配套脚本（见 [d4r-vk/](d4r-vk/)），无 `libwinpthread-1.dll` 依赖。
    - **重要限制**：目前仅进游戏菜单验证过确实能跑，**未验证实机帧节奏（frame pacing）**，**效率比 DX12 慢一点**，且**还不能用改过的 Anti-Lag 2（`GpuSyncController`）**。
 
