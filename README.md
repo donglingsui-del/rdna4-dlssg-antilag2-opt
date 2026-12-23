@@ -31,6 +31,9 @@
    - 再双击运行 [d4r-opt/apply_rdna4_opt.cmd](d4r-opt/apply_rdna4_opt.cmd)，脚本会**自动备份**并**在你本地**完成 0 像素差优化（支持 `-DryRun` 预览、`-NoPointerClamp` 激进选项与 `-Rollback` 一键回滚）。
 4. **可与望月 `dlssnr-amd.asi` 共存兼容**
    - 本版 `winmm.dll` 保留了完整的 ASI 插件加载能力，已在 DX12 下实测可与用户自行获取的望月 `dlssnr-amd.asi`（放入 `OptiScaler\plugins\`）及 `d4r` 4X MFG 正常共存。本仓库**不提供也不分发**任何 `dlssnr-amd` 二进制或模型权重（`.bin`），且此说明仅针对独立共存使用，与 `d4r` 上游无涉。
+5. **Vulkan DLSS-MFG 实验性支持（`v1.1.0` 新增）**
+   - `v1.1.0` 随包附带去符号静态编译的 `VkLayer_nvxrt.dll`、`nvxrt-scan.exe` 及配套脚本（见 [d4r-vk/](d4r-vk/)），无 `libwinpthread-1.dll` 依赖。
+   - **重要限制**：目前仅进游戏菜单验证过确实能跑，**未验证实机帧节奏（frame pacing）**，**效率比 DX12 慢一点**，且**还不能用改过的 Anti-Lag 2（`GpuSyncController`）**。
 
 ---
 
@@ -99,6 +102,15 @@
    ```
    若你还本地克隆了 `countervolts/d4r`（commit `d17fb5f`）并打上了 `d4r-opt\patches\01..03*.patch`，可加 `-D4rRepo <path>` 一并重编 DL1Net 卷积、纯融合 decoder group 与 Full 硬件纹理 Blend（详见 [d4r-opt/README.md](d4r-opt/README.md)）。
 
+### 第四步：（可选 / 实验性）在 Vulkan 游戏中启用 DLSS-MFG
+
+> [!WARNING]
+> **实验性支持**：仅在菜单中确认过可运行，**未验证帧节奏**，**效率比 DX12 慢一点**，**暂不能使用改版 Anti-Lag 2**。
+
+1. 将 `d4r-vk/` 中的 `VkLayer_nvxrt.dll`、`nvxrt_layer.json`、`run_vulkan_game_isolated.ps1`、`configs\{P,E}.json` 放入 `OptiScaler\custom\d4r\dlssg\vk\`；将 `launch_vk_P.bat`、`launch_vk_E.bat`、`d4r-mode.ps1` 放到游戏 `.exe` 同级目录。
+2. 用 `d4r-vk\build_vk_cache.ps1` 在本地生成独立 Vulkan 缓存 `%LOCALAPPDATA%\d4r\nvxrt_vk`（严禁与 DX12 的 `nvxrt` 混用）。
+3. 先用 `.\d4r-mode.ps1 -Mode vk-upscaler`（或 `vk-dlssg`）切换 `OptiScaler.ini`，再用 `launch_vk_P.bat` / `launch_vk_E.bat` 拖入启动游戏 `.exe`（详见 [d4r-vk/README.md](d4r-vk/README.md)）。
+
 ---
 
 ## 目录结构
@@ -107,7 +119,8 @@
 rdna4-dlssg-antilag2-opt/
 ├── configs/                # OptiScaler 推荐项、dlssg_host.ini、d4r.ini 模板
 ├── optiscaler/             # 对应 winmm.dll 的完整 GPL-3.0 补丁、未跟踪源码与构建指南
-├── d4r-host/               # 对应 _nvngx.dll_dlssg_host.dll 的 GPL-3.0 补丁与 stripped 构建脚本
+├── d4r-host/               # 对应 _nvngx.dll_dlssg_host.dll 与 VkLayer_nvxrt.dll 的 GPL-3.0 补丁
+├── d4r-vk/                 # 实验性 Vulkan 后端构建脚本、层清单、隔离启动器与本地缓存生成脚本
 ├── d4r-opt/                # 零闭源/零缓存依赖的 d4r RDNA 4 本地优化脚本与上游补丁
 ├── LICENSE                 # GNU GPL v3.0
 ├── THIRD_PARTY_NOTICES.md  # 上游鸣谢、合规边界与免责声明

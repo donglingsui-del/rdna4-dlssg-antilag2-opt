@@ -1,0 +1,9 @@
+{
+  "name": "P",
+  "description": "Performance profile: NVXRT_WAVE64=1 + NVXRT_TEX=hw + NVXRT_ACC=fast (default)",
+  "env": {
+    "NVXRT_WAVE64": "1",
+    "NVXRT_TEX": "hw",
+    "NVXRT_ACC": "fast"
+  }
+}

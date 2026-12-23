@@ -1249,7 +1249,7 @@ index bfd6fac..7a85be2 100644
  };
  // Before nvngx_dlssg.dll creates a frame generation feature: its buffers start a pointer heap of their own (the DXIL
 diff --git a/fg/dlssg/host/dlssg_host.cpp b/fg/dlssg/host/dlssg_host.cpp
-index a5f5e05..32e8acc 100644
+index a5f5e05..5f76b7e 100644
 --- a/fg/dlssg/host/dlssg_host.cpp
 +++ b/fg/dlssg/host/dlssg_host.cpp
 @@ -26,8 +26,10 @@
@@ -1833,11 +1833,11 @@ index a5f5e05..32e8acc 100644
 +        logf("%s(Vulkan FG %ux%u) -> dlssg 0xBAD00002 refused by d4r host", call, w, h);
 +        logf("D4R ROOT CAUSE: VkLayer_nvxrt.dll is NOT loaded - %d/8 VK_NVX device functions are missing (%s).",
 +             missing, names);
-+        logf("D4R 根因：VkLayer_nvxrt.dll 未加载（8 个 NVX 函数缺失）。直接双击 bg3.exe 不会带上 Vulkan 层，"
++        logf("D4R 根因：VkLayer_nvxrt.dll 未加载（8 个 NVX 函数缺失）。直接启动游戏 exe 不会带上 Vulkan 层，"
 +             "DLSS-G 必然创建失败。");
-+        logf("D4R 修复：关闭游戏，双击 d4r-vk\\launch_P.bat（或 launch_E.bat）启动；不要直接启动 bg3.exe。");
-+        logf("D4R FIX: close the game and start it via d4r-vk\\launch_P.bat or launch_E.bat "
-+             "(or run_vulkan_game_isolated.ps1 -Config P). Starting bg3.exe directly cannot load the layer.");
++        logf("D4R 修复：关闭游戏，改用 launch_vk_P.bat（或 launch_vk_E.bat）启动；不要直接启动游戏 exe。");
++        logf("D4R FIX: close the game and start it via launch_vk_P.bat or launch_vk_E.bat "
++             "(or run_vulkan_game_isolated.ps1 -Config P). Starting the game exe directly cannot load the layer.");
 +        logf("D4R 说明：NVX 缺失期间跳过原生 CreateFeature；后续重复 BAD00002 失败最多每 10 秒输出一行摘要。");
 +        return true;
 +    }
@@ -1846,7 +1846,7 @@ index a5f5e05..32e8acc 100644
 +        g_nvxSuppressed = 0;
 +        g_nvxLastLog = now;
 +        logf("D4R THROTTLE: VkLayer_nvxrt.dll is still missing; %llu CreateFeature request%s refused, %llu "
-+             "suppressed since the last report. Use d4r-vk\\launch_P.bat or launch_E.bat, not bg3.exe.",
++             "suppressed since the last report. Use launch_vk_P.bat or launch_vk_E.bat, not the game exe directly.",
 +             g_nvxFails, g_nvxFails == 1 ? "" : "s", suppressed);
 +        return true;
 +    }

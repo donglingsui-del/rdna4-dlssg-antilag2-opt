@@ -1,0 +1,7 @@
+{
+  "name": "E",
+  "description": "Exact profile: NVXRT_WAVE64=1 only (no hardware filtering, no fast accumulation; 0-pixel-difference reference)",
+  "env": {
+    "NVXRT_WAVE64": "1"
+  }
+}
