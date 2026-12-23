@@ -116,8 +116,6 @@ rdna4-dlssg-antilag2-opt/
 
 - **Q：为什么本包里的 `_nvngx.dll_dlssg_host.dll` 没有 `CopyFmt` 参数？**
   - 本仓严格遵循 GPL-3.0：只发布本机存有完整对应源码、并用 `-O2 -s` 去除本机调试路径重编的干净版本（基于 `d4r` `d17fb5f` + `d4r-host/d4r-host-dualmode.patch`）。
-- **Q：直接替换旧版 `winmm.dll` 就行吗？**
-  - 可以（记得先备份）；如果原本用的是 `dxgi.dll` 或 `version.dll`，重命名为对应文件名即可。建议同时合并 `AggressiveGpuSync = 1` 与 `AggressiveGpuSyncLead = 0.45`。
 - **Q：支持 N 卡或其他 A 卡吗？**
   - `GpuSyncController` 与通用 DX12 优化理论上不挑显卡，但 `d4r-opt/` 下的 WaveSize/tile 调优是专门针对 **RDNA 4（`gfx1201` / 64 CU）** 实测调校的；RDNA 2/3 上请自行 A/B 验证或加 `-Rollback` 回滚。
 - **Q：为什么 `optiscaler/` 补丁里还带了 `Ginseng3` / `FrameWarp` / `DynamicMFG`？**
