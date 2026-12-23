@@ -29,6 +29,8 @@
 3. **如何在不分发缓存/NVIDIA DLL 的前提下用上 `d4r` RDNA 4 优化？**
    - 用户先按官方 `countervolts/d4r` 安装流程在本地生成 `%LOCALAPPDATA%\d4r\nvxrt`；
    - 再双击运行 [d4r-opt/apply_rdna4_opt.cmd](d4r-opt/apply_rdna4_opt.cmd)，脚本会**自动备份**并**在你本地**完成 0 像素差优化（支持 `-DryRun` 预览、`-NoPointerClamp` 激进选项与 `-Rollback` 一键回滚）。
+4. **可与望月 `dlssnr-amd.asi` 共存兼容**
+   - 本版 `winmm.dll` 保留了完整的 ASI 插件加载能力，已在 DX12 下实测可与用户自行获取的望月 `dlssnr-amd.asi`（放入 `OptiScaler\plugins\`）及 `d4r` 4X MFG 正常共存。本仓库**不提供也不分发**任何 `dlssnr-amd` 二进制或模型权重（`.bin`），且此说明仅针对独立共存使用，与 `d4r` 上游无涉。
 
 ---
 
