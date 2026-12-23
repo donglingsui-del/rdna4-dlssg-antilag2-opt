@@ -1,0 +1,25 @@
+# Binaries & release staging (upload DLLs via GitHub Releases, never commit to git)
+*.dll
+*.exe
+*.lib
+*.pdb
+*.obj
+dist-release/
+
+# NVIDIA-derived or runtime-generated shader/cache outputs (NEVER commit)
+*.dxil
+*.spv
+*.bin
+*.ptx
+nvxrt/
+nvxrt_vk/
+*.log
+*.bak*
+
+# Local IDE / OS / Python cache
+__pycache__/
+*.pyc
+.vscode/
+.vs/
+Thumbs.db
+Desktop.ini

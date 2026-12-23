@@ -1,0 +1,23 @@
+--- a/fg/dlssg/translator/rt.hlsl
++++ b/fg/dlssg/translator/rt.hlsl
+@@ -72,8 +72,9 @@
+ struct NvxExt { uint memLo, memHi, zero, memLast, gx, gy, gz, pad2; };   // memLast: heap bytes - 16
+ cbuffer NvxCB : register(b0) { NvxExt nvx_ext; uint4 nvx_pcw[256]; };
+ // The pointer heap: a root UAV (no bounds, but AMD's fastest loads and stores; a bounded view costs ~0.6 ms per real
+-// frame at 4x). Offsets are clamped to the heap (nvx_off), so a stray address stays inside it: the executor sends launches
+-// whose pointers lie outside the heap to the Vulkan route, the clamp only keeps a bug from reaching other GPU memory.
++// frame at 4x). Offsets are the pointer minus the heap base (nvx_off); the executor sends launches whose pointers lie
++// outside the heap to the Vulkan route. No per-access clamp: the dispatch-time pointer checks are the only guard, as
++// in the Vulkan route's buffer_reference arithmetic.
+ RWByteAddressBuffer nvx_mem : register(u0);
+ ByteAddressBuffer nvx_infob : register(t0);
+ 
+@@ -98,7 +99,7 @@
+ uint64_t nvx_p64(uint off) { return packUint2x32(uint2(nvx_pword(off >> 2), nvx_pword((off >> 2) + 1u))); }
+ 
+ // ---------------------------------------------------------------- memory through CUDA pointers
+-uint nvx_off(uint64_t a) { return uint(min(a - packUint2x32(uint2(nvx_ext.memLo, nvx_ext.memHi)), uint64_t(nvx_ext.memLast))); }
++uint nvx_off(uint64_t a) { return uint(a - packUint2x32(uint2(nvx_ext.memLo, nvx_ext.memHi))); }
+ uint nvx_ld_NvxU8(uint64_t a) { uint o = nvx_off(a); return (nvx_mem.Load(o & ~3u) >> ((o & 3u) * 8u)) & 0xffu; }
+ int nvx_ld_NvxI8(uint64_t a) { uint o = nvx_off(a); return int(nvx_mem.Load(o & ~3u) << (24u - (o & 3u) * 8u)) >> 24; }
+ uint16_t nvx_ld_NvxU16(uint64_t a) { return nvx_mem.Load<uint16_t>(nvx_off(a)); }

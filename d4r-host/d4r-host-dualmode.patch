@@ -1,0 +1,2155 @@
+diff --git a/fg/dlssg/host/cubin_d3d12.cpp b/fg/dlssg/host/cubin_d3d12.cpp
+index e01fd52..58487b4 100644
+--- a/fg/dlssg/host/cubin_d3d12.cpp
++++ b/fg/dlssg/host/cubin_d3d12.cpp
+@@ -38,6 +38,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <string_view>
+ #include <deque>
+ #include <map>
+ #include <memory>
+@@ -271,6 +272,9 @@ struct CuFunction {
+     std::map<PipeKey, VkPipeline> pipelines;
+     uint64_t launches = 0;
+     bool warned = false;
++    int dxUsesGlobal = -1; // -1 unchecked, 0 pure texture/surface kernel (no nvx_mem), 1 uses global pointers
++    bool dxHasExactP64 = false;
++    std::vector<uint32_t> dxP64Offsets; // sorted unique 8-byte-aligned param offsets read by nvx_p64()
+ };
+ 
+ // an NvAPI_D3D12_CreateCubinComputeShader* object: a function with its block shape
+@@ -1226,7 +1230,7 @@ struct PtrHeap
+ {
+     ID3D12Heap* heap = nullptr;
+     ID3D12Resource* span = nullptr;
+-    uint64_t va = 0, size = 0, used = 0;
++    uint64_t va = 0, size = 0, used = 0, peakUsed = 0;
+     uint64_t id = 0;     // stable across erases (PtrHeapRef finds its heap by it)
+     uint32_t live = 0;   // DLSS-G buffers placed in it and not destroyed yet
+ };
+@@ -1244,8 +1248,9 @@ void ptrHeapsDropDead(bool keepLast)
+     for (size_t i = 0; i < g_ptrHeaps.size();) {
+         PtrHeap& c = g_ptrHeaps[i];
+         if (c.live != 0 || (keepLast && g_ptrHeaps.size() == 1)) { ++i; continue; }
+-        logf("pointer heap: %llu MB at 0x%llx released (its DLSS-G buffers are gone)", (unsigned long long)(c.size >> 20),
+-             (unsigned long long)c.va);
++        logf("pointer heap: %llu MB at 0x%llx released (peak used %llu KB / %llu MB, its DLSS-G buffers are gone)",
++             (unsigned long long)(c.size >> 20), (unsigned long long)c.va,
++             (unsigned long long)(c.peakUsed >> 10), (unsigned long long)(c.size >> 20));
+         if (c.span) c.span->Release();
+         if (c.heap) c.heap->Release();
+         g_ptrHeaps.erase(g_ptrHeaps.begin() + i);
+@@ -1285,7 +1290,7 @@ static const GUID kPtrHeapRefGuid = {0x6c1f7a52, 0x3d0b, 0x4e8a, {0x9b, 0x61, 0x
+ bool g_ptrHeapOff = false;
+ bool g_ptrHeapOn = false;   // set by configure(): [Host] Route=dxil (or CUX_PTRHEAP=1)
+ void* o_committed = nullptr;
+-static const uint64_t kPtrHeapBytes = 256ull << 20;
++uint64_t g_ptrHeapBytes = 256ull << 20;
+ 
+ // Buffers on the game's device that are not in a pointer heap (any thread, any creator): the DXIL route must not run
+ // a launch that reaches one (rt.hlsl clamps every offset into the heap: such an access reads or writes the wrong
+@@ -1403,7 +1408,7 @@ HRESULT STDMETHODCALLTYPE pCommittedImpl(ID3D12Device* dv, const D3D12_HEAP_PROP
+         ptrHeapsDropDead(false);   // a released feature's heap: gone before the new one, so one heap stays
+         PtrHeap c;
+         c.id = ++g_ptrHeapIds;
+-        c.size = std::max<uint64_t>(kPtrHeapBytes, (ai.SizeInBytes + 0xffff) & ~0xffffull);
++        c.size = std::max<uint64_t>(g_ptrHeapBytes, (ai.SizeInBytes + 0xffff) & ~0xffffull);
+         D3D12_HEAP_DESC hd{};
+         hd.SizeInBytes = c.size;
+         hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+@@ -1450,7 +1455,14 @@ HRESULT STDMETHODCALLTYPE pCommittedImpl(ID3D12Device* dv, const D3D12_HEAP_PROP
+              (unsigned long long)va, (unsigned long long)(h->va + off));
+         g_ptrHeapOff = true;
+     }
++    const uint64_t prevMark = h->peakUsed >> 24;
+     h->used = off + ai.SizeInBytes;
++    if (h->used > h->peakUsed) h->peakUsed = h->used;
++    const uint64_t newMark = h->peakUsed >> 24;
++    if (newMark > prevMark)
++        logf("pointer heap %llu: used %llu KB (%llu MB / %llu MB)", (unsigned long long)h->id,
++             (unsigned long long)(h->peakUsed >> 10), (unsigned long long)(h->peakUsed >> 20),
++             (unsigned long long)(h->size >> 20));
+     static int logged = 0;
+     if (logged++ < 4)
+         logf("pointer heap: DLSS-G buffer of %llu bytes placed at offset %llu (0x%llx)", (unsigned long long)d->Width,
+@@ -1676,11 +1688,32 @@ struct BoundState {
+     std::vector<RootArg> args[2];
+ };
+ 
++struct DxBufferedLaunch {
++    CuFunction* fn = nullptr;
++    uint32_t grid[3] = {};
++    uint32_t block[3] = {};
++    uint32_t smem = 0;
++    std::vector<uint8_t> params;
++};
++
++struct DxPendingGroup {
++    int groupIdx = -1;
++    uint32_t count = 0;
++    uint64_t lastLaunch = 0;
++    DxBufferedLaunch m[2];
++};
++
+ struct Chain {
+     std::atomic<ID3D12GraphicsCommandList*> list{nullptr};
+     std::atomic<ID3D12GraphicsCommandList*> target{nullptr};   // null: the list itself
+     std::atomic<bool> dirty{false};
+     bool closed = false;
++    bool dxBound = false;
++    bool dxNeedsBarrier = false;
++    uint64_t dxSpan = 0;
++    ID3D12Resource* dxSpanRes = nullptr;
++    ID3D12PipelineState* dxPso = nullptr;
++    DxPendingGroup dxGrp;
+     D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+     BoundState state;
+     std::vector<Batch*> batches;   // batches[k] runs after part k-1 (part -1 = the list itself)
+@@ -1707,6 +1740,9 @@ Chain* findChain(void* list)
+     return nullptr;
+ }
+ 
++void leaveDx(Chain* c, ID3D12GraphicsCommandList* t);
++void flushDxGroup(Chain* c, ID3D12GraphicsCommandList* list);
++
+ } // namespace
+ } // namespace cux
+ 
+@@ -1721,9 +1757,15 @@ extern "C" void* cux_split_target(void* self, unsigned slot)
+     if (g_splitLog) c->trace += " s" + std::to_string(slot);
+     // EndQuery (53), SetMarker (56), BeginEvent (57), EndEvent (58) touch nothing the kernels read or write: they go
+     // into the next D3D12 part without ending the open kernel batch (a timestamp then lands after the batch)
+-    if (!(slot == 53 || slot == 56 || slot == 57 || slot == 58) || g_cfg.splitQueries)
+-        c->dirty.store(true, std::memory_order_relaxed);
+     ID3D12GraphicsCommandList* t = c->target.load(std::memory_order_acquire);
++        if (c->dxGrp.count > 0 && !(slot == 53 || slot == 56 || slot == 57 || slot == 58))
++            flushDxGroup(c, t ? t : static_cast<ID3D12GraphicsCommandList*>(self));
++        if (!(slot == 53 || slot == 56 || slot == 57 || slot == 58)) {
++        leaveDx(c, t);
++        c->dirty.store(true, std::memory_order_relaxed);
++    } else if (g_cfg.splitQueries) {
++        c->dirty.store(true, std::memory_order_relaxed);
++    }
+     return t ? t : self;
+ }
+ 
+@@ -1757,6 +1799,18 @@ RootArg& arg(Chain* c, int gfx, UINT i)
+ // present, aliasing) may make the driver touch the memory and ends the batch as any other recording does.
+ // Exact=1 / Barriers=split restores splitting at every barrier.
+ bool g_splitBarriers = false;
++// [Host] DxBarrier: the UAV barrier before a DXIL launch. 1 = every UAV (default), 2 = the pointer heap only,
++// 0 = none (measurement only: the launches overlap and read stale data, the output is wrong).
++int g_dxBarrierMode = 1;
++int g_clearLogs = 0;
++void dxUavBarrier(List* t, ID3D12Resource* heap)
++{
++    if (g_dxBarrierMode == 0) return;
++    D3D12_RESOURCE_BARRIER ub{};
++    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++    if (g_dxBarrierMode == 2) ub.UAV.pResource = heap;
++    orig<void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*)>(t, 26)(t, 1, &ub);
++}
+ bool shaderOnly(D3D12_RESOURCE_STATES s)
+ {
+     const D3D12_RESOURCE_STATES ok = D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+@@ -1791,6 +1845,14 @@ void STDMETHODCALLTYPE sResourceBarrier(List* self, UINT n, const D3D12_RESOURCE
+     List* t;
+     if (Chain* c = stateChain(self, t)) {
+         c->slotCalls[26]++;
++        if (c->dxBound) {
++            for (UINT i = 0; i < n; i++) {
++                if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && b[i].UAV.pResource == nullptr) {
++                    c->dxNeedsBarrier = false;
++                    break;
++                }
++            }
++        }
+         bool harmless = !g_splitBarriers;
+         for (UINT i = 0; i < n && harmless; i++) {
+             if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) continue;
+@@ -1799,7 +1861,10 @@ void STDMETHODCALLTYPE sResourceBarrier(List* self, UINT n, const D3D12_RESOURCE
+                        ((shaderOnly(from) && shaderOnly(to)) ||
+                         (g_cfg.vkCopies && copyOrShader(from) && copyOrShader(to) && (shaderOnly(from) || shaderOnly(to))));
+         }
+-        if (!harmless) c->dirty.store(true, std::memory_order_relaxed);
++        if (!harmless) {
++            if (c->dxGrp.count > 0) flushDxGroup(c, t);
++            c->dirty.store(true, std::memory_order_relaxed);
++        }
+         if (g_splitLog) {
+             char t[64];
+             for (UINT i = 0; i < n; i++) {
+@@ -1812,18 +1877,34 @@ void STDMETHODCALLTYPE sResourceBarrier(List* self, UINT n, const D3D12_RESOURCE
+             }
+         }
+     }
++    // [Host] DxBarrier 3/4/5 (measurement only): drop what the model itself records between its kernels.
++    if (g_dxBarrierMode >= 3) {
++        std::vector<D3D12_RESOURCE_BARRIER> keep;
++        keep.reserve(n);
++        for (UINT i = 0; i < n; i++) {
++            bool drop = false;
++            if ((g_dxBarrierMode == 3 || g_dxBarrierMode == 5) && b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) drop = true;
++            if ((g_dxBarrierMode == 4 || g_dxBarrierMode == 5) && b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
++                shaderOnly(b[i].Transition.StateBefore) && shaderOnly(b[i].Transition.StateAfter)) drop = true;
++            if (!drop) keep.push_back(b[i]);
++        }
++        if (keep.empty()) return;
++        orig<void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*)>(t, 26)(t, (UINT)keep.size(), keep.data());
++        return;
++    }
+     orig<void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*)>(t, 26)(t, n, b);
+ }
+ 
+ void STDMETHODCALLTYPE sSetPipelineState(List* self, ID3D12PipelineState* p)
+ {
+-    List* t; if (Chain* c = stateChain(self, t)) c->state.pso = p;
++    List* t; if (Chain* c = stateChain(self, t)) { leaveDx(c, t); c->state.pso = p; }
+     orig<void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*)>(t, 25)(t, p);
+ }
+ void STDMETHODCALLTYPE sSetDescriptorHeaps(List* self, UINT n, ID3D12DescriptorHeap* const* h)
+ {
+     List* t;
+     if (Chain* c = stateChain(self, t)) {
++        leaveDx(c, t);
+         c->state.heapCount = std::min<UINT>(n, 2);
+         for (UINT i = 0; i < c->state.heapCount; i++) c->state.heaps[i] = h[i];
+     }
+@@ -1832,19 +1913,20 @@ void STDMETHODCALLTYPE sSetDescriptorHeaps(List* self, UINT n, ID3D12DescriptorH
+ template <int Gfx> void STDMETHODCALLTYPE sSetRootSignature(List* self, ID3D12RootSignature* rs)
+ {
+     List* t;
+-    if (Chain* c = stateChain(self, t)) { c->state.rs[Gfx] = rs; c->state.args[Gfx].clear(); }
++    if (Chain* c = stateChain(self, t)) { leaveDx(c, t); c->state.rs[Gfx] = rs; c->state.args[Gfx].clear(); }
+     orig<void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*)>(t, 29 + Gfx)(t, rs);
+ }
+ template <int Gfx> void STDMETHODCALLTYPE sSetTable(List* self, UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h)
+ {
+     List* t;
+-    if (Chain* c = stateChain(self, t)) { auto& a = arg(c, Gfx, i); a.kind = 1; a.value = h.ptr; }
++    if (Chain* c = stateChain(self, t)) { leaveDx(c, t); auto& a = arg(c, Gfx, i); a.kind = 1; a.value = h.ptr; }
+     orig<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE)>(t, 31 + Gfx)(t, i, h);
+ }
+ template <int Gfx> void STDMETHODCALLTYPE sSetConstant(List* self, UINT i, UINT v, UINT off)
+ {
+     List* t;
+     if (Chain* c = stateChain(self, t)) {
++        leaveDx(c, t);
+         auto& a = arg(c, Gfx, i);
+         a.kind = 2;
+         if (a.consts.size() <= off) a.consts.resize(off + 1);
+@@ -1856,6 +1938,7 @@ template <int Gfx> void STDMETHODCALLTYPE sSetConstants(List* self, UINT i, UINT
+ {
+     List* t;
+     if (Chain* c = stateChain(self, t)) {
++        leaveDx(c, t);
+         auto& a = arg(c, Gfx, i);
+         a.kind = 2;
+         if (a.consts.size() < off + n) a.consts.resize(off + n);
+@@ -1866,7 +1949,7 @@ template <int Gfx> void STDMETHODCALLTYPE sSetConstants(List* self, UINT i, UINT
+ template <int Gfx, int Kind> void STDMETHODCALLTYPE sSetView(List* self, UINT i, D3D12_GPU_VIRTUAL_ADDRESS va)
+ {
+     List* t;
+-    if (Chain* c = stateChain(self, t)) { auto& a = arg(c, Gfx, i); a.kind = Kind; a.value = va; }
++    if (Chain* c = stateChain(self, t)) { leaveDx(c, t); auto& a = arg(c, Gfx, i); a.kind = Kind; a.value = va; }
+     orig<void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS)>(t, 37 + 2 * (Kind - 3) + Gfx)(t, i, va);
+ }
+ 
+@@ -1893,6 +1976,163 @@ void replay(Chain* c, List* l)
+     }
+ }
+ 
++#ifdef D4R_KERNEL_TIMING
++// Measurement-only DXIL timestamping: D3D12 timestamps around every DXIL dispatch, resolved at leaveDx() and read
++// back a few evaluates later. The table is logged through nvxrt.log like the Vulkan per-kernel timing block.
++namespace {
++const uint32_t kDxTsMax = 4096, kDxTsRing = 8;
++ID3D12QueryHeap* g_dxQh = nullptr;
++ID3D12Resource* g_dxRb[kDxTsRing] = {};
++uint64_t* g_dxRbMap[kDxTsRing] = {};
++uint32_t g_dxTsNext = 0, g_dxRingNext = 0;
++struct DxTsMark { uint32_t idx; std::string label; };
++std::vector<DxTsMark> g_dxMarks;
++struct DxTsEval { uint32_t rb; uint32_t count; std::vector<DxTsMark> marks; };
++std::deque<DxTsEval> g_dxEvals;
++std::map<std::string, std::pair<double, uint64_t>> g_dxTime;
++uint64_t g_dxLogged = 0;
++double g_dxMsPerTick = 0;
++
++using DxEndQueryFn = void(STDMETHODCALLTYPE*)(List*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT);
++using DxResolveFn = void(STDMETHODCALLTYPE*)(List*, ID3D12QueryHeap*, D3D12_QUERY_TYPE, UINT, UINT, ID3D12Resource*, UINT64);
++
++bool dxTsInit()
++{
++    if (g_dxQh) return true;
++    if (!g.d3d) return false;
++    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kDxTsMax};
++    if (FAILED(g.d3d->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void**)&g_dxQh))) { g_dxQh = nullptr; return false; }
++    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
++    D3D12_RESOURCE_DESC rd{};
++    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    rd.Width = (UINT64)kDxTsMax * 8;
++    rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
++    rd.SampleDesc.Count = 1;
++    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    for (uint32_t i = 0; i < kDxTsRing; i++) {
++        if (FAILED(g.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
++                                                  __uuidof(ID3D12Resource), (void**)&g_dxRb[i])) ||
++            FAILED(g_dxRb[i]->Map(0, nullptr, (void**)&g_dxRbMap[i]))) { g_dxQh = nullptr; return false; }
++    }
++    if (!g_dxMsPerTick && !g.d3dTsMsPerTick.empty()) g_dxMsPerTick = g.d3dTsMsPerTick.begin()->second;
++    if (!g_dxMsPerTick) {
++        // The DXIL-only route may have no Vulkan hand-off to fill d3dTsMsPerTick. Ask the device for the same GPU clock
++        // through a temporary queue once; D3D12 timestamp frequency is per adapter/queue type.
++        D3D12_COMMAND_QUEUE_DESC qd{};
++        qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
++        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
++        ID3D12CommandQueue* q = nullptr;
++        if (SUCCEEDED(g.d3d->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&q)) && q) {
++            UINT64 f = 0;
++            if (SUCCEEDED(q->GetTimestampFrequency(&f)) && f) g_dxMsPerTick = 1000.0 / (double)f;
++            q->Release();
++        }
++    }
++    return true;
++}
++
++bool dxTsBegin(List* t, const std::string& label)
++{
++    // the game's queue frequency arrives with the first Vulkan hand-off stamp: pick it up whenever it shows up
++    if (!g_dxMsPerTick && !g.d3dTsMsPerTick.empty()) g_dxMsPerTick = g.d3dTsMsPerTick.begin()->second;
++    const bool ok = t && g_cfg.kernelTiming && dxTsInit() && g_dxMsPerTick > 0 && g_dxTsNext + 2 <= kDxTsMax;
++    if (!ok) return false;
++    orig<DxEndQueryFn>(t, 53)(t, g_dxQh, D3D12_QUERY_TYPE_TIMESTAMP, g_dxTsNext);
++    g_dxMarks.push_back({g_dxTsNext, label});
++    g_dxTsNext++;
++    return true;
++}
++
++void dxTsEnd(List* t, bool on)
++{
++    if (!on || !t) return;
++    orig<DxEndQueryFn>(t, 53)(t, g_dxQh, D3D12_QUERY_TYPE_TIMESTAMP, g_dxTsNext);
++    g_dxTsNext++;
++}
++
++void dxTsFlush(List* t)
++{
++    if (!g_dxQh || !g_dxTsNext || !t) return;
++    uint32_t slot = g_dxRingNext % kDxTsRing;
++    orig<DxResolveFn>(t, 54)(t, g_dxQh, D3D12_QUERY_TYPE_TIMESTAMP, 0, g_dxTsNext, g_dxRb[slot], 0);
++    g_dxEvals.push_back({slot, g_dxTsNext, std::move(g_dxMarks)});
++    g_dxMarks.clear();
++    g_dxTsNext = 0;
++    g_dxRingNext++;
++    // read back the evaluate from kDxTsRing-1 flushes ago: the slot it used is not the one being written now
++    if (g_dxEvals.size() > kDxTsRing - 1) {
++        DxTsEval e = std::move(g_dxEvals.front());
++        g_dxEvals.pop_front();
++        if (e.rb != slot && g_dxRbMap[e.rb]) {
++            const uint64_t* ts = g_dxRbMap[e.rb];
++            for (auto& m : e.marks) {
++                uint64_t a = ts[m.idx], b = ts[m.idx + 1];
++                if (b > a) { auto& acc = g_dxTime[m.label]; acc.first += (double)(b - a) * g_dxMsPerTick; acc.second++; }
++            }
++            g_dxLogged += e.marks.size();
++        }
++    }
++    if (g_dxLogged >= 10000) {
++        double total = 0;
++        for (auto& k : g_dxTime) total += k.second.first;
++        std::vector<std::pair<double, std::string>> v;
++        for (auto& k : g_dxTime) v.push_back({k.second.first, k.first});
++        std::sort(v.rbegin(), v.rend());
++        std::string out;
++        char buf[256];
++        for (auto& e : v) {
++            auto& acc = g_dxTime[e.second];
++            snprintf(buf, sizeof buf, "\n  %9.3f ms total  %7llu dispatches  %7.4f ms each  %5.1f%%  %s", acc.first,
++                     (unsigned long long)acc.second, acc.first / (double)(acc.second ? acc.second : 1),
++                     total ? 100.0 * acc.first / total : 0.0, e.second.c_str());
++            out += buf;
++        }
++        logf("DXIL kernel timing, last %llu dispatches: %.3f ms on the DXIL route%s", (unsigned long long)g_dxLogged, total,
++             out.c_str());
++        g_dxTime.clear();
++        g_dxLogged = 0;
++    }
++}
++}   // namespace
++#endif
++
++void leaveDx(Chain* c, List* t)
++{
++    if (!c) return;
++#ifdef D4R_KERNEL_TIMING
++    {
++        List* tf = t;
++        if (!tf) tf = c->target.load(std::memory_order_acquire);
++        if (!tf) tf = c->list.load(std::memory_order_acquire);
++        dxTsFlush(tf);
++    }
++#endif
++    if (c->dxGrp.count > 0) {
++        List* fl = t;
++        if (!fl) {
++            fl = c->target.load(std::memory_order_acquire);
++            if (!fl) fl = c->list.load(std::memory_order_acquire);
++        }
++        flushDxGroup(c, fl);
++    }
++    if (!c->dxBound) return;
++    if (!t) {
++        t = c->target.load(std::memory_order_acquire);
++        if (!t) t = c->list.load(std::memory_order_acquire);
++    }
++    const bool needBar = c->dxNeedsBarrier;
++    ID3D12Resource* heap = c->dxSpanRes;
++    c->dxBound = false;
++    c->dxNeedsBarrier = false;
++    c->dxSpan = 0;
++    c->dxSpanRes = nullptr;
++    c->dxPso = nullptr;
++    if (t) {
++        if (needBar) dxUavBarrier(t, heap);
++        replay(c, t);
++    }
++}
++
+ // ------------------------------------------------------------------------------------------------ batches, parts
+ void cmdRelease(VkCommandBuffer cmd)
+ {
+@@ -2174,6 +2414,10 @@ Chain* chainFor(List* list, bool create)
+         c.target.store(nullptr);
+         c.dirty.store(false);
+         c.closed = false;
++        c.dxBound = false;
++        c.dxNeedsBarrier = false;
++        c.dxSpan = 0;
++        c.dxPso = nullptr;
+         c.type = list->GetType();
+         c.state = BoundState{};
+         c.batches.clear();
+@@ -2190,6 +2434,10 @@ Chain* chainFor(List* list, bool create)
+ 
+ void finishChain(Chain* c)
+ {
++    c->dxBound = false;
++    c->dxNeedsBarrier = false;
++    c->dxSpan = 0;
++    c->dxPso = nullptr;
+     c->list.store(nullptr, std::memory_order_release);
+     c->target.store(nullptr);
+     c->batches.clear();
+@@ -2206,6 +2454,7 @@ Batch* batchFor(List* list)
+         logf("launch into a closed list %p", (void*)list);
+         return nullptr;
+     }
++    leaveDx(c, nullptr);
+     if (!c->batches.empty() && !c->dirty.load()) return c->batches.back();
+     // nothing to append to: the kernels run after what was recorded so far, later D3D12 work goes into a new part
+     ID3D12Device* d3d = nullptr;
+@@ -2244,8 +2493,10 @@ HRESULT STDMETHODCALLTYPE hClose(List* list)
+         std::lock_guard<std::recursive_mutex> l(g_lock);
+         if (Chain* c = findChain(list)) {
+             if (c->parts.empty()) {
++                leaveDx(c, list);
+                 finishChain(c);   // tracked during an evaluate without launches: nothing to split
+             } else if (!c->closed) {
++                leaveDx(c, c->target.load(std::memory_order_acquire));
+                 HRESULT worst = S_OK;
+                 for (auto& p : c->parts) {
+                     HRESULT r = o_close(p.list);
+@@ -2265,6 +2516,8 @@ HRESULT STDMETHODCALLTYPE hClose(List* list)
+ 
+ void discardChain(Chain* c)
+ {
++    c->dxGrp.count = 0;
++    c->dxGrp.groupIdx = -1;
+     for (auto& p : c->parts) {
+         if (!c->closed) o_close(p.list);
+         g.freeParts.push_back(p);
+@@ -2665,6 +2918,7 @@ ID3D12PipelineState* dxPso(CuFunction& fn, const uint32_t block[3])
+             std::string first(text.begin(), std::find(text.begin(), text.end(), (uint8_t)'\n'));
+             std::string flags = first.rfind("// dxc: ", 0) == 0 ? first.substr(8) : "-T cs_6_6 -E main -enable-16bit-types -HV 2021";
+             while (!flags.empty() && (flags.back() == '\r' || flags.back() == ' ')) flags.pop_back();
++            if (flags.find("-O3") == std::string::npos) flags += " -O3";
+             path = base + v + key + ".dxil";
+             char defs[128];
+             snprintf(defs, sizeof defs, " -DNVX_BX=%u -DNVX_BY=%u -DNVX_BZ=%u", block[0], block[1], block[2]);
+@@ -2713,10 +2967,273 @@ bool dxWanted(const CuFunction& fn)
+ 
+ // records fn as a D3D12 dispatch into the list (the Vulkan batch ends before it); false: the Vulkan route runs it
+ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize);
++
++struct DxDecGroupSpec {
++    const char* name;
++    const char* shader;
++    const char* m0;
++    const char* m1;
++    const char* m2a;
++    const char* m2b;
++    uint32_t G;
++    uint32_t TH;
++    uint32_t block[3];
++};
++
++static const DxDecGroupSpec kDxDecGroups[3] = {
++    {
++        "dl1_dec4", "dxgrp_dl1_dec4",
++        "4d5821c974a133b0fa99ad83cc429049d549c0f9ae49fadaf6d897c06bb35414:k_upscale",
++        "34c059d1d1f3e083fb2d45806e8872985c7b9d2d7c35f0c299fc44efbfb17cd8:k_element_wise",
++        "97d6598f61b72bd3f03661460d6d1480e7c607a10d1c52bc2279e76afbb849d4:k_conv_fp16_nhwc",
++        nullptr,
++        4u, 8u, {32u, 8u, 1u}
++    },
++    {
++        "dl1_dec8", "dxgrp_dl1_dec8",
++        "7f2b2e87b28cbe5e5669c1fba3660dcfc8957693d42a9db8aa4ad54f264cceb5:k_upscale",
++        "7e65660011e9190a540811a11f1d36522c4fe9570d09e8aa0900afafba08bf56:k_element_wise",
++        "8a0bffe1aa9ae62080db8158407bc49d0ab65b6d3185ac0dcba9f596759f3cfb:k_conv_fp16_nhwc",
++        nullptr,
++        8u, 4u, {32u, 4u, 1u}
++    },
++    {
++        "dl1_dec16", "dxgrp_dl1_dec16",
++        "79161b8d55565b623e070a1fbb34df1215672ef90784220566554a6118dacde1:k_upscale",
++        "1d6dd912cd631de2f88c678c792eaa49f39de540d1d367d1c1d73c9f502148c2:k_element_wise",
++        "23aab3e63f3fd2610f9c6e0ba51d8a2a4d93b710405243ac84d1e07ebf960a1f:k_conv_fp16_nhwc",
++        "a9c155ea7d64f36caa78000c7b867d3a1eebcee7e07b1982439b54fcd0cd6e5a:k_conv_fp16_nhwc",
++        16u, 4u, {32u, 8u, 1u}
++    },
++};
++
++ID3D12PipelineState* dxGroupPso(const DxDecGroupSpec& spec)
++{
++    char key[64];
++    snprintf(key, sizeof key, ".%ux%ux%u", spec.block[0], spec.block[1], spec.block[2]);
++    std::string k = std::string("dxgrp:") + spec.shader + key;
++    DxPso& e = g_dxPsos[k];
++    if (e.tried) return e.pso;
++    e.tried = true;
++    std::vector<uint8_t> blob;
++    std::string base = std::string(g_dxDir) + "/" + spec.shader;
++    const char* variants[] = {g_cfg.accFast ? ".fa" : nullptr, ""};
++    auto stale = [](const std::string& dxil, const std::string& hlsl) {
++        WIN32_FILE_ATTRIBUTE_DATA a{}, b{};
++        if (!GetFileAttributesExW(wide(dxil).c_str(), GetFileExInfoStandard, &a) ||
++            !GetFileAttributesExW(wide(hlsl).c_str(), GetFileExInfoStandard, &b))
++            return false;
++        return CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) < 0;
++    };
++    std::string srcBase = g_hlslDir.empty() ? std::string() : g_hlslDir + "/" + spec.shader;
++    std::string path;
++    bool found = false;
++    for (const char* v : variants) {
++        if (!v) continue;
++        path = base + v + key + ".dxil";
++        if (!srcBase.empty() && stale(path, srcBase + v + ".hlsl")) break;
++        if (readFile(path, blob)) { found = true; break; }
++    }
++    if (!found && !g_hlslDir.empty() && !g_dxc.empty()) {
++        for (const char* v : variants) {
++            if (!v) continue;
++            std::string src = g_hlslDir + "/" + spec.shader + v + ".hlsl";
++            std::vector<uint8_t> text;
++            if (!readFile(src, text)) continue;
++            std::string first(text.begin(), std::find(text.begin(), text.end(), (uint8_t)'\n'));
++            std::string flags = first.rfind("// dxc: ", 0) == 0 ? first.substr(8) : "-T cs_6_6 -E main -enable-16bit-types -HV 2021";
++            while (!flags.empty() && (flags.back() == '\r' || flags.back() == ' ')) flags.pop_back();
++            if (flags.find("-O3") == std::string::npos) flags += " -O3";
++            path = base + v + key + ".dxil";
++            char defs[128];
++            snprintf(defs, sizeof defs, " -DNVX_BX=%u -DNVX_BY=%u -DNVX_BZ=%u", spec.block[0], spec.block[1], spec.block[2]);
++            std::string cmd = "\"" + g_dxc + "\" -nologo " + flags + defs + " -I \"" + g_hlslDir + "\" -Fo \"" + path + "\" \"" + src + "\"";
++            std::wstring wcmd = wide(cmd);
++            STARTUPINFOW si{sizeof si};
++            PROCESS_INFORMATION pi{};
++            DWORD code = 1;
++            if (CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
++                WaitForSingleObject(pi.hProcess, 120000);
++                GetExitCodeProcess(pi.hProcess, &code);
++                CloseHandle(pi.hProcess);
++                CloseHandle(pi.hThread);
++            }
++            found = code == 0 && readFile(path, blob);
++            break;
++        }
++    }
++    if (!found) return nullptr;
++    if (!g.dxRs && FAILED(g.d3d->CreateRootSignature(0, blob.data(), blob.size(), __uuidof(ID3D12RootSignature), (void**)&g.dxRs)))
++        return nullptr;
++    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
++    pd.pRootSignature = g.dxRs;
++    pd.CS = {blob.data(), blob.size()};
++    HRESULT hr = g.d3d->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), (void**)&e.pso);
++    logf("DXIL group PSO %s %s (0x%08lx)", path.c_str(), SUCCEEDED(hr) ? "loaded" : "FAILED", (unsigned long)hr);
++    if (FAILED(hr)) e.pso = nullptr;
++    return e.pso;
++}
++
++static uint32_t readU32(const uint8_t* p, uint32_t off) { uint32_t v; memcpy(&v, p + off, 4); return v; }
++static uint64_t readU64(const uint8_t* p, uint32_t off) { uint64_t v; memcpy(&v, p + off, 8); return v; }
++
++void flushDxGroup(Chain* c, List* list)
++{
++    if (!c || c->dxGrp.count == 0) return;
++    uint32_t n = c->dxGrp.count;
++    DxBufferedLaunch local[2];
++    for (uint32_t i = 0; i < n; i++) local[i] = std::move(c->dxGrp.m[i]);
++    c->dxGrp.count = 0;
++    c->dxGrp.groupIdx = -1;
++    if (!list) return;
++    for (uint32_t i = 0; i < n; i++) {
++        DxBufferedLaunch& b = local[i];
++        if (!b.fn) continue;
++        dxLaunchImpl(list, *b.fn, b.grid, b.block, b.params.empty() ? nullptr : b.params.data(), (uint32_t)b.params.size());
++    }
++}
++
++bool dxTryDecoderGroup(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3],
++                       const uint8_t* pbuf, uint32_t psize)
++{
++    if (!g_cfg.dxilGroups || !g_dxCompare.empty() || !dxInit()) return false;
++    Chain* c = chainFor(list, true);
++    if (!c || c->closed) return false;
++
++    if (c->dxGrp.count > 0) {
++        const DxDecGroupSpec& spec = kDxDecGroups[c->dxGrp.groupIdx];
++        const bool seqOk = (g.launchCount == c->dxGrp.lastLaunch + 1) && pbuf && psize <= 256;
++        if (seqOk && c->dxGrp.count == 1 && fn.gkey == spec.m1) {
++            DxBufferedLaunch& b = c->dxGrp.m[1];
++            b.fn = &fn;
++            memcpy(b.grid, grid, 12);
++            memcpy(b.block, block, 12);
++            b.params.assign(pbuf, pbuf + psize);
++            c->dxGrp.count = 2;
++            c->dxGrp.lastLaunch = g.launchCount;
++            return true;
++        }
++        if (seqOk && c->dxGrp.count == 2 &&
++            (fn.gkey == spec.m2a || (spec.m2b && fn.gkey == spec.m2b)) &&
++            dxWanted(fn)) {
++            const auto& m0 = c->dxGrp.m[0].params;
++            const auto& m1 = c->dxGrp.m[1].params;
++            if (m0.size() >= 40 && m1.size() >= 52 && psize >= 40) {
++                const uint64_t up_in = readU64(m0.data(), 0), up_out = readU64(m0.data(), 8);
++                const uint32_t Hp = readU32(m0.data(), 32), Wp = readU32(m0.data(), 36);
++                const uint64_t ew_a = readU64(m1.data(), 0), ew_b = readU64(m1.data(), 8), ew_out = readU64(m1.data(), 16);
++                const uint32_t ew_W = readU32(m1.data(), 24), ew_H = readU32(m1.data(), 28), ew_C = readU32(m1.data(), 32);
++                const uint32_t Wa = readU32(m1.data(), 36), Ha = readU32(m1.data(), 40);
++                const uint32_t Wb = readU32(m1.data(), 44), Hb = readU32(m1.data(), 48);
++                const uint64_t conv_w = readU64(pbuf, 0), conv_in = readU64(pbuf, 8), conv_out = readU64(pbuf, 24);
++                const uint32_t conv_W = readU32(pbuf, 16), conv_H = readU32(pbuf, 20);
++                const uint32_t conv_Wo = readU32(pbuf, 32), conv_Ho = readU32(pbuf, 36);
++
++                const bool chainOk =
++                    ew_a == up_out && conv_in == ew_out &&
++                    (uint32_t)((int32_t)ew_C >> 3) == spec.G &&
++                    conv_W == ew_W && conv_H == ew_H &&
++                    (int32_t)Wa > 0 && (int32_t)Ha > 0 && (int32_t)Wb > 0 && (int32_t)Hb > 0 &&
++                    Wa <= Wp && Ha <= Hp;
++
++                ID3D12Resource* spanRes = nullptr;
++                uint64_t spanSize = 0;
++                const uint64_t span = chainOk ? ptrHeapSpanVa(conv_w, &spanRes, &spanSize) : 0;
++                auto inSpan = [&](uint64_t v) { return span && v >= span && v < span + spanSize; };
++                ID3D12PipelineState* pso = (chainOk && inSpan(up_in) && inSpan(ew_b) && inSpan(conv_w) && inSpan(conv_out))
++                    ? dxGroupPso(spec) : nullptr;
++                if (pso && conv_Wo > 0 && conv_Ho > 0) {
++                    c->dxGrp.count = 0;
++                    c->dxGrp.groupIdx = -1;
++                    List* t = c->target.load();
++                    if (!t) t = c->list.load();
++                    c->dirty.store(true);
++                    if (g.dxInfoGen != g.infoGen) {
++                        memcpy(g.dxInfoMap, g.info, kInfoBytes);
++                        g.dxInfoGen = g.infoGen;
++                    }
++                    const uint32_t fgrid[3] = {(conv_Wo + 15u) / 16u, (conv_Ho + spec.TH - 1u) / spec.TH, 1u};
++                    if (g.dxCbNext + 4352 > (16ull << 20)) g.dxCbNext = 0;
++                    uint64_t off = g.dxCbNext;
++                    g.dxCbNext += 4352;
++                    uint8_t* cb = g.dxCbMap + off;
++                    uint32_t ext[8] = {(uint32_t)span, (uint32_t)(span >> 32), 0, (uint32_t)(spanSize - 16), fgrid[0], fgrid[1], fgrid[2], 0};
++                    memcpy(cb, ext, sizeof ext);
++                    memset(cb + 32, 0, 768);
++                    memcpy(cb + 32, m0.data(), m0.size());
++                    memcpy(cb + 32 + 256, m1.data(), m1.size());
++                    memcpy(cb + 32 + 512, pbuf, psize);
++
++                    using SetHeaps = void(STDMETHODCALLTYPE*)(List*, UINT, ID3D12DescriptorHeap* const*);
++                    using SetRs = void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*);
++                    using SetPso = void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
++                    using SetView = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
++                    using Disp = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
++                    using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
++                    if (!c->dxBound || c->dxNeedsBarrier) dxUavBarrier(t, spanRes);
++                    if (!c->dxBound) {
++                        ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
++                        orig<SetHeaps>(t, 28)(t, 2, heaps);
++                        orig<SetRs>(t, 29)(t, g.dxRs);
++                        orig<SetView>(t, 41)(t, 1, span);
++                        orig<SetView>(t, 39)(t, 2, g.dxInfo->GetGPUVirtualAddress());
++                        orig<SetView>(t, 41)(t, 3, span);
++                        c->dxBound = true;
++                        c->dxSpan = span;
++                        c->dxSpanRes = spanRes;
++                        c->dxPso = nullptr;
++                    } else if (span != c->dxSpan) {
++                        orig<SetView>(t, 41)(t, 1, span);
++                        orig<SetView>(t, 41)(t, 3, span);
++                        c->dxSpan = span;
++                    }
++                    if (pso != c->dxPso) {
++                        orig<SetPso>(t, 25)(t, pso);
++                        c->dxPso = pso;
++                    }
++                    orig<SetView>(t, 37)(t, 0, g.dxCb->GetGPUVirtualAddress() + off);
++#ifdef D4R_KERNEL_TIMING
++                    const bool tsOn = dxTsBegin(t, std::string("DGRP_") + spec.name);
++                    orig<Disp>(t, 14)(t, fgrid[0], fgrid[1], fgrid[2]);
++                    dxTsEnd(t, tsOn);
++#else
++                    orig<Disp>(t, 14)(t, fgrid[0], fgrid[1], fgrid[2]);
++#endif
++                    c->dxNeedsBarrier = true;
++                    if (g_splitLog) c->trace += std::string(" DGRP:") + spec.name;
++                    static std::set<std::string> s_grpLogged;
++                    if (s_grpLogged.insert(spec.name).second)
++                        logf("DXIL group %s fused: grid %ux%ux%u (out %ux%u)", spec.name, fgrid[0], fgrid[1], fgrid[2], conv_Wo, conv_Ho);
++                    return true;
++                }
++            }
++        }
++        flushDxGroup(c, list);
++    }
++
++    if (pbuf && psize <= 256 && dxWanted(fn)) {
++        for (int i = 0; i < 3; i++) {
++            if (fn.gkey == kDxDecGroups[i].m0) {
++                DxBufferedLaunch& b = c->dxGrp.m[0];
++                b.fn = &fn;
++                memcpy(b.grid, grid, 12);
++                memcpy(b.block, block, 12);
++                b.params.assign(pbuf, pbuf + psize);
++                c->dxGrp.groupIdx = i;
++                c->dxGrp.count = 1;
++                c->dxGrp.lastLaunch = g.launchCount;
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ // [Host] KernelTiming: the CPU time the DXIL route spends per launch (the game's thread records it)
+ bool dxLaunch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize)
+ {
+     if (!g_dxCompare.empty() && fn.name == g_dxCompare) return false;   // DxilCompare: the real launch stays on Vulkan
++    if (dxTryDecoderGroup(list, fn, grid, block, pbuf, psize)) return true;
+     if (!g_cfg.kernelTiming) return dxLaunchImpl(list, fn, grid, block, pbuf, psize);
+     static LARGE_INTEGER f{};
+     static double us = 0, worst = 0;
+@@ -2737,40 +3254,256 @@ bool dxLaunch(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t
+     }
+     return r;
+ }
++static bool dxIsIdentChar(char c)
++{
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
++}
++
++static std::string_view dxTrimSv(std::string_view sv)
++{
++    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
++        sv.remove_prefix(1);
++    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
++        sv.remove_suffix(1);
++    return sv;
++}
++
++static size_t dxSkipWs(std::string_view sv, size_t p)
++{
++    while (p < sv.size() && (sv[p] == ' ' || sv[p] == '\t' || sv[p] == '\r' || sv[p] == '\n'))
++        ++p;
++    return p;
++}
++
++static bool dxParseUintLit(std::string_view sv, size_t& pos, uint64_t& val)
++{
++    size_t p = dxSkipWs(sv, pos);
++    if (p >= sv.size() || sv[p] < '0' || sv[p] > '9') return false;
++    uint64_t v = 0;
++    while (p < sv.size() && sv[p] >= '0' && sv[p] <= '9') {
++        v = v * 10 + (uint64_t)(sv[p] - '0');
++        ++p;
++    }
++    while (p < sv.size() && (sv[p] == 'u' || sv[p] == 'U' || sv[p] == 'l' || sv[p] == 'L'))
++        ++p;
++    pos = p;
++    val = v;
++    return true;
++}
++
++static bool dxEvalConstReg(std::string_view sv, std::string_view regName, std::vector<uint64_t>& outVals)
++{
++    outVals.clear();
++    if (regName.empty()) return false;
++    size_t pos = 0;
++    while ((pos = sv.find(regName, pos)) != std::string_view::npos) {
++        const bool leftOk = (pos == 0) || !dxIsIdentChar(sv[pos - 1]);
++        const size_t end = pos + regName.size();
++        const bool rightOk = (end >= sv.size()) || !dxIsIdentChar(sv[end]);
++        pos = end;
++        if (!leftOk || !rightOk) continue;
++
++        size_t p = dxSkipWs(sv, end);
++        if (p >= sv.size()) continue;
++        if (sv[p] == '=') {
++            if (p + 1 < sv.size() && sv[p + 1] == '=') continue; // comparison ==
++            ++p;
++            uint64_t val = 0;
++            if (!dxParseUintLit(sv, p, val)) return false;
++            p = dxSkipWs(sv, p);
++            if (p >= sv.size() || sv[p] != ';') return false;
++            outVals.push_back(val);
++        } else if ((sv[p] == '+' || sv[p] == '-' || sv[p] == '*' || sv[p] == '/' || sv[p] == '%' ||
++                    sv[p] == '&' || sv[p] == '|' || sv[p] == '^') &&
++                   p + 1 < sv.size() && sv[p + 1] == '=') {
++            return false; // compound assignment
++        } else if ((sv[p] == '+' && p + 1 < sv.size() && sv[p + 1] == '+') ||
++                   (sv[p] == '-' && p + 1 < sv.size() && sv[p + 1] == '-')) {
++            return false; // increment / decrement
++        }
++    }
++    return !outVals.empty();
++}
++
++static void dxCollectExactP64Offsets(CuFunction& fn, std::string_view sv)
++{
++    fn.dxHasExactP64 = false;
++    fn.dxP64Offsets.clear();
++    std::vector<uint32_t> offsets;
++    bool exact = true;
++    size_t pos = 0;
++    constexpr std::string_view kNeedle = "nvx_p64(";
++    while ((pos = sv.find(kNeedle, pos)) != std::string_view::npos) {
++        if (pos > 0 && dxIsIdentChar(sv[pos - 1])) {
++            pos += kNeedle.size();
++            continue;
++        }
++        size_t start = pos + kNeedle.size();
++        int depth = 1;
++        size_t cur = start;
++        while (cur < sv.size() && depth > 0) {
++            if (sv[cur] == '(') ++depth;
++            else if (sv[cur] == ')') --depth;
++            ++cur;
++        }
++        if (depth != 0) {
++            exact = false;
++            break;
++        }
++        std::string_view expr = dxTrimSv(sv.substr(start, cur - start - 1));
++        pos = cur;
++
++        size_t p = 0;
++        uint64_t a = 0;
++        if (dxParseUintLit(expr, p, a)) {
++            p = dxSkipWs(expr, p);
++            if (p == expr.size()) {
++                offsets.push_back((uint32_t)a);
++                continue;
++            }
++            if (expr[p] == '+') {
++                ++p;
++                uint64_t b = 0;
++                if (dxParseUintLit(expr, p, b) && dxSkipWs(expr, p) == expr.size()) {
++                    offsets.push_back((uint32_t)(a + b));
++                    continue;
++                }
++            }
++            exact = false;
++            break;
++        }
++        if (expr.size() >= 5 && expr.compare(0, 5, "uint(") == 0) {
++            size_t close = expr.find(')', 5);
++            if (close == std::string_view::npos) {
++                exact = false;
++                break;
++            }
++            std::string_view reg = dxTrimSv(expr.substr(5, close - 5));
++            bool validReg = !reg.empty();
++            for (char c : reg) {
++                if (!dxIsIdentChar(c)) {
++                    validReg = false;
++                    break;
++                }
++            }
++            if (!validReg) {
++                exact = false;
++                break;
++            }
++            uint64_t add = 0;
++            size_t tail = dxSkipWs(expr, close + 1);
++            if (tail < expr.size()) {
++                if (expr[tail] != '+') {
++                    exact = false;
++                    break;
++                }
++                ++tail;
++                if (!dxParseUintLit(expr, tail, add) || dxSkipWs(expr, tail) != expr.size()) {
++                    exact = false;
++                    break;
++                }
++            }
++            std::vector<uint64_t> baseVals;
++            if (!dxEvalConstReg(sv, reg, baseVals)) {
++                exact = false;
++                break;
++            }
++            for (uint64_t bv : baseVals)
++                offsets.push_back((uint32_t)(bv + add));
++            continue;
++        }
++        exact = false;
++        break;
++    }
++    if (exact && !offsets.empty()) {
++        std::sort(offsets.begin(), offsets.end());
++        offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
++        fn.dxP64Offsets = std::move(offsets);
++        fn.dxHasExactP64 = true;
++        logf("DXIL route: %s exact nvx_p64 offsets (%zu slots)", fn.name.c_str(), fn.dxP64Offsets.size());
++    }
++}
++
++bool dxFunctionUsesGlobal(CuFunction& fn)
++{
++    if (fn.dxUsesGlobal >= 0) return fn.dxUsesGlobal != 0;
++    fn.dxUsesGlobal = 1; // conservative fallback if HLSL cannot be read
++    if (g_hlslDir.empty() || !fn.module) return true;
++    std::string base = g_hlslDir + "/" + fn.module->hash.substr(0, 8) + "_" + fn.name;
++    static const char* const kVariants[] = {".fa.hw", ".hw", ".fa", ""};
++    for (const char* v : kVariants) {
++        std::vector<uint8_t> text;
++        if (!readFile(base + v + ".hlsl", text)) continue;
++        std::string_view sv(reinterpret_cast<const char*>(text.data()), text.size());
++        const bool uses = sv.find("nvx_ld_Nvx") != std::string_view::npos ||
++                          sv.find("nvx_st_Nvx") != std::string_view::npos ||
++                          sv.find("nvx_atom") != std::string_view::npos ||
++                          sv.find("nvx_mem") != std::string_view::npos;
++        fn.dxUsesGlobal = uses ? 1 : 0;
++        if (!uses)
++            logf("DXIL route: %s uses no global pointers (pure texture/surface kernel)", fn.name.c_str());
++        else
++            dxCollectExactP64Offsets(fn, sv);
++        return uses;
++    }
++    return true;
++}
++
+ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint32_t block[3], const uint8_t* pbuf, uint32_t psize)
+ {
+     if (!dxWanted(fn) || psize > 4096 || !dxInit()) return false;
+     if (!g.groups.empty() && g.groupFirst.count(fn.gkey)) return false;
++    const bool usesGlobal = dxFunctionUsesGlobal(fn);
+     ID3D12Resource* spanRes = nullptr;
+     uint64_t spanSize = 0;
+     uint64_t first = 0;   // the first pointer-looking parameter picks the heap (same test as below)
+-    if (pbuf)
+-        for (uint32_t i = 0; i + 8 <= psize && !first; i += 8) {
+-            uint64_t v;
+-            memcpy(&v, pbuf + i, 8);
+-            if (v >= (1ull << 32) && v < (1ull << 40) && (uint32_t)v >= (1u << 20)) first = v;
++    auto pickFirst = [&](uint32_t i) {
++        if (i + 8 > psize) return;
++        uint64_t v;
++        memcpy(&v, pbuf + i, 8);
++        if ((v & 3ull) == 0 && v >= (1ull << 32) && v < (1ull << 40) && (uint32_t)v >= (1u << 20)) first = v;
++    };
++    if (usesGlobal && pbuf) {
++        if (fn.dxHasExactP64) {
++            for (uint32_t i : fn.dxP64Offsets) {
++                pickFirst(i);
++                if (first) break;
++            }
++        } else {
++            for (uint32_t i = 0; i + 8 <= psize && !first; i += 8) pickFirst(i);
+         }
++    }
+     uint64_t span = ptrHeapSpanVa(first, &spanRes, &spanSize);
+     if (!span) return false;
+     // A real pointer outside the pointer heap (a buffer not created through the redirection): this launch keeps the
+-    // Vulkan route, which reaches any address. Pointers have large low halves; packed integer pairs (0x50_00000002)
+-    // do not.
+-    if (pbuf)
+-        for (uint32_t i = 0; i + 8 <= psize; i += 8) {
+-            uint64_t v;
+-            memcpy(&v, pbuf + i, 8);
+-            if (v < (1ull << 32) || v >= (1ull << 40) || (v >= span && v < span + spanSize)) continue;
+-            uint64_t start = 0;
+-            const OutsideBuf* ob = outsideBuf(v, &start);
+-            if ((uint32_t)v >= (1u << 20) || ob) {
+-                static std::set<std::string> told;
+-                if (told.insert(fn.module->hash + fn.name + std::to_string(i)).second)
+-                    logf("DXIL route: %s param %u = 0x%llx is outside the pointer heap%s%s: the Vulkan route runs it",
+-                         fn.name.c_str(), i, (unsigned long long)v, ob ? ", in the " : " (no known buffer)",
+-                         ob ? (ob->how + " at offset " + std::to_string(v - start)).c_str() : "");
+-                return false;
+-            }
++    // Vulkan route, which reaches any address. Pointers are 4-byte aligned and have large low halves; packed integer
++    // pairs (0x400000001) do not.
++    auto checkOutside = [&](uint32_t i) -> bool {
++        if (i + 8 > psize) return true;
++        uint64_t v;
++        memcpy(&v, pbuf + i, 8);
++        if ((v & 3ull) != 0 || v < (1ull << 32) || v >= (1ull << 40) || (v >= span && v < span + spanSize)) return true;
++        uint64_t start = 0;
++        const OutsideBuf* ob = outsideBuf(v, &start);
++        if ((uint32_t)v >= (1u << 20) || ob) {
++            static std::set<std::string> told;
++            if (told.insert(fn.module->hash + fn.name + std::to_string(i)).second)
++                logf("DXIL route: %s param %u = 0x%llx is outside the pointer heap%s%s: the Vulkan route runs it",
++                     fn.name.c_str(), i, (unsigned long long)v, ob ? ", in the " : " (no known buffer)",
++                     ob ? (ob->how + " at offset " + std::to_string(v - start)).c_str() : "");
++            return false;
+         }
++        return true;
++    };
++    if (usesGlobal && pbuf) {
++        if (fn.dxHasExactP64) {
++            for (uint32_t i : fn.dxP64Offsets)
++                if (!checkOutside(i)) return false;
++        } else {
++            for (uint32_t i = 0; i + 8 <= psize; i += 8)
++                if (!checkOutside(i)) return false;
++        }
++    }
+     // T1 kernels: their own block shape and grid, as launch() computes them for the Vulkan route
+     uint32_t bk[3] = {block[0], block[1], block[2]}, gr[3] = {grid[0], grid[1], grid[2]};
+     const KernelMeta& m = fn.meta;
+@@ -2801,28 +3534,58 @@ bool dxLaunchImpl(List* list, CuFunction& fn, const uint32_t grid[3], const uint
+     uint32_t ext[8] = {(uint32_t)span, (uint32_t)(span >> 32), 0, (uint32_t)(spanSize - 16), grid[0], grid[1], grid[2], 0};
+     memcpy(cb, ext, sizeof ext);
+     if (pbuf && psize) memcpy(cb + 32, pbuf, psize);
++    if (fn.launches >= 2 && pbuf && fn.name == "Kernel_InputMvecProcessing" && psize >= 160) {
++        static int s_mvLog = 0;
++        if (s_mvLog++ < 1) {
++            uint32_t mvSub[4] = {}, outSz[2] = {};
++            float sc[2] = {};
++            memcpy(mvSub, pbuf + 8, 16);
++            memcpy(outSz, pbuf + 144, 8);
++            memcpy(sc, pbuf + 152, 8);
++            logf("InputMvecProcessing: mvSub=(%u,%u,%u,%u) out=(%u,%u) scale=(%.6g,%.6g)",
++                 mvSub[0], mvSub[1], mvSub[2], mvSub[3], outSz[0], outSz[1], sc[0], sc[1]);
++        }
++    }
+     using SetHeaps = void(STDMETHODCALLTYPE*)(List*, UINT, ID3D12DescriptorHeap* const*);
+     using SetRs = void(STDMETHODCALLTYPE*)(List*, ID3D12RootSignature*);
+     using SetPso = void(STDMETHODCALLTYPE*)(List*, ID3D12PipelineState*);
+     using SetView = void(STDMETHODCALLTYPE*)(List*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+     using Disp = void(STDMETHODCALLTYPE*)(List*, UINT, UINT, UINT);
+     using Barrier = void(STDMETHODCALLTYPE*)(List*, UINT, const D3D12_RESOURCE_BARRIER*);
+-    D3D12_RESOURCE_BARRIER ub{};
+-    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+-    orig<Barrier>(t, 26)(t, 1, &ub);
+-    ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
+-    orig<SetHeaps>(t, 28)(t, 2, heaps);
+-    orig<SetRs>(t, 29)(t, g.dxRs);
+-    orig<SetPso>(t, 25)(t, pso);
++    if (!c->dxBound || c->dxNeedsBarrier) dxUavBarrier(t, spanRes);
++    if (!c->dxBound) {
++        ID3D12DescriptorHeap* heaps[2] = {g.dxViews, g.dxSamplers};
++        orig<SetHeaps>(t, 28)(t, 2, heaps);
++        orig<SetRs>(t, 29)(t, g.dxRs);
++        orig<SetView>(t, 41)(t, 1, span);
++        orig<SetView>(t, 39)(t, 2, g.dxInfo->GetGPUVirtualAddress());
++        orig<SetView>(t, 41)(t, 3, span);   // AMD's intrinsic slot (WMMA); the driver reads the operations, not the buffer
++        c->dxBound = true;
++        c->dxSpan = span;
++        c->dxSpanRes = spanRes;
++        c->dxPso = nullptr;
++    } else if (span != c->dxSpan) {
++        orig<SetView>(t, 41)(t, 1, span);
++        orig<SetView>(t, 41)(t, 3, span);
++        c->dxSpan = span;
++    }
++    if (pso != c->dxPso) {
++        orig<SetPso>(t, 25)(t, pso);
++        c->dxPso = pso;
++    }
+     orig<SetView>(t, 37)(t, 0, g.dxCb->GetGPUVirtualAddress() + off);
+-    orig<SetView>(t, 41)(t, 1, span);
+-    orig<SetView>(t, 39)(t, 2, g.dxInfo->GetGPUVirtualAddress());
+-    orig<SetView>(t, 41)(t, 3, span);   // AMD's intrinsic slot (WMMA); the driver reads the operations, not the buffer
++#ifdef D4R_KERNEL_TIMING
++    const bool tsOn = dxTsBegin(t, fn.module->hash.substr(0, 8) + "_" + fn.name);
+     orig<Disp>(t, 14)(t, grid[0], grid[1], grid[2]);
+-    orig<Barrier>(t, 26)(t, 1, &ub);
+-    replay(c, t);   // DLSS-G's own heaps, root signature, pipeline and root arguments
++    dxTsEnd(t, tsOn);
++#else
++    orig<Disp>(t, 14)(t, grid[0], grid[1], grid[2]);
++#endif
++    c->dxNeedsBarrier = true;
+     if (g_splitLog) c->trace += " D:" + fn.name.substr(0, 40);
+-    if (g.dxLaunches++ < 4) logf("DXIL route: %s grid %ux%ux%u block %ux%ux%u", fn.name.c_str(), grid[0], grid[1], grid[2], block[0], block[1], block[2]);
++    if (g_cfg.trace || g.dxLaunches < 4)   // [Host] Trace: every launch, not only the first four
++        logf("DXIL route: %s grid %ux%ux%u block %ux%ux%u", fn.name.c_str(), grid[0], grid[1], grid[2], block[0], block[1], block[2]);
++    g.dxLaunches++;
+     return true;
+ }
+ 
+@@ -3017,6 +3780,7 @@ void dxComparePass(Chain* c, List* t, uint32_t realSlot, uint32_t mode, uint32_t
+     };
+     D3D12_RESOURCE_BARRIER ub{};
+     ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
++    leaveDx(c, t);
+     orig<Barrier>(t, 26)(t, 1, &ub);
+     if (mode == 1) {
+         transition(g_cmp.result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+@@ -3466,8 +4230,15 @@ void STDMETHODCALLTYPE sClearUav(List* self, D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3
+             }
+         }
+         if (g_splitLog) c->trace += Float ? " s50" : " s49";
++        leaveDx(c, t);
+         c->dirty.store(true, std::memory_order_relaxed);
+     }
++    if (g_dxBarrierMode == 6) return;   // measurement only: no clear at all (the output is wrong)
++    if (g_clearLogs++ < 24 && res) {
++        const D3D12_RESOURCE_DESC rd = res->GetDesc();
++        logf("clear %s on D3D12: %p dim %d %llux%u fmt %d, rects %u", Float ? "float" : "uint", (void*)res,
++             (int)rd.Dimension, (unsigned long long)rd.Width, rd.Height, (int)rd.Format, nrects);
++    }
+     using Fn = void(STDMETHODCALLTYPE*)(List*, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource*,
+                                         const void*, UINT, const D3D12_RECT*);
+     orig<Fn>(t, kSlot)(t, gpu, cpu, res, values, nrects, rects);
+@@ -3628,6 +4399,7 @@ void STDMETHODCALLTYPE sCopyResource(List* self, ID3D12Resource* dst, ID3D12Reso
+             }
+         }
+         if (g_splitLog) c->trace += " s17";
++        leaveDx(c, t);
+         c->dirty.store(true, std::memory_order_relaxed);
+     }
+     orig<void(STDMETHODCALLTYPE*)(List*, ID3D12Resource*, ID3D12Resource*)>(t, 17)(t, dst, src);
+@@ -3905,6 +4677,7 @@ void configure(const Config& config)
+ {
+     g_cfg = config;
+     g_splitBarriers = config.splitBarriers;
++    g_dxBarrierMode = (int)config.dxBarrier;
+     g_splitLog = config.splitLog;
+     g_cache = utf8(config.cacheDir);
+     for (char& c : g_cache) if (c == '\\') c = '/';
+@@ -3932,8 +4705,11 @@ void configure(const Config& config)
+     if (g_log == INVALID_HANDLE_VALUE && !config.logPath.empty())
+         g_log = CreateFileW(config.logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+-    logf("cubin executor configured: cache %s, texture-unit filtering %d, fp32 accumulation %d, groups %d",
+-         g_cache.c_str(), (int)config.texHw, (int)config.accFast, (int)config.groups);
++    if (config.ptrHeapMB >= 32 && config.ptrHeapMB <= 1024)
++        g_ptrHeapBytes = (uint64_t)config.ptrHeapMB << 20;
++    logf("cubin executor configured: cache %s, texture-unit filtering %d, fp32 accumulation %d, groups %d, ptrHeap %llu MB",
++         g_cache.c_str(), (int)config.texHw, (int)config.accFast, (int)config.groups,
++         (unsigned long long)(g_ptrHeapBytes >> 20));
+ }
+ 
+ void* queryInterface(unsigned id)
+@@ -3955,7 +4731,7 @@ void attach(void* device)
+     hookDevice(static_cast<ID3D12Device*>(device));
+ }
+ 
+-FgScope::FgScope(void* list) : outer(t_fg == 0)
++FgScope::FgScope(void* list) : list(list), outer(t_fg == 0)
+ {
+     t_fg++;
+     if (list && g_listHooks) {
+@@ -3965,6 +4741,11 @@ FgScope::FgScope(void* list) : outer(t_fg == 0)
+ }
+ FgScope::~FgScope()
+ {
++    if (list && g_listHooks) {
++        std::lock_guard<std::recursive_mutex> l(g_lock);
++        if (Chain* c = chainFor(static_cast<List*>(list), false))
++            leaveDx(c, nullptr);
++    }
+     t_fg--;
+     if (outer && g.ok && g.launchCount && (g.launchCount % 20000) < 200) {
+         std::lock_guard<std::recursive_mutex> l(g_lock);
+@@ -3995,4 +4776,37 @@ std::string summary()
+     return b;
+ }
+ 
++void* origListMethod(void** vt, unsigned slot)
++{
++    if (!vt || slot >= 86) return nullptr;
++    int n = g_nListVts.load(std::memory_order_acquire);
++    for (int i = 0; i < n; i++) {
++        if (g_listVts[i].vt.load(std::memory_order_acquire) == vt)
++            return g_listVts[i].orig[slot];
++    }
++    return nullptr;
++}
++
++void* origQueueExecute(void** qvt)
++{
++    if (!qvt) return nullptr;
++    int n = g_nQueueVts.load(std::memory_order_acquire);
++    for (int i = 0; i < n; i++) {
++        if (g_queueVts[i].vt.load(std::memory_order_acquire) == qvt)
++            return g_queueVts[i].orig[10];
++    }
++    return nullptr;
++}
++
+ } // namespace cux
++
++// Expose original d3d12core vtable targets so peer hooks (e.g. DLSSNR-AMD Direct-ELF) can unwrap our vtable split.
++extern "C" __declspec(dllexport) void* CUX_OrigD3D12ListMethod(void** vt, unsigned slot)
++{
++    return cux::origListMethod(vt, slot);
++}
++
++extern "C" __declspec(dllexport) void* CUX_OrigD3D12QueueExecute(void** qvt)
++{
++    return cux::origQueueExecute(qvt);
++}
+diff --git a/fg/dlssg/host/cubin_d3d12.h b/fg/dlssg/host/cubin_d3d12.h
+index bfd6fac..7a85be2 100644
+--- a/fg/dlssg/host/cubin_d3d12.h
++++ b/fg/dlssg/host/cubin_d3d12.h
+@@ -21,6 +21,8 @@ struct Config {
+     bool vkCopies = true;    // CopyResource between kernels runs on the kernels' queue where it is exact (no hand-off)
+     unsigned queuePriority = 0; // global priority of the kernels' queue: 0 driver default, 1 low, 2 medium, 3 high, 4 realtime
+     bool dxil = false;         // the kernels as D3D12 compute in DLSS-G's own command lists (no Vulkan device)
++    bool dxilGroups = true;    // [Host] DxilGroups: pure-fused single-dispatch DL1Net decoder groups on the DXIL route
++    unsigned ptrHeapMB = 0;    // [Host] PtrHeapMB: pointer heap size in MB (0 = default 256)
+     std::wstring dxc;          // dxc.exe that compiles them on first use (CACHE/hlsl -> CACHE/dxil)
+     std::wstring dxilCompare;  // [Host] DxilCompare: one kernel on Vulkan as usual and on DXIL into a shadow of its output,
+                                // the two compared on the GPU and logged (finds where a translation differs in a game)
+@@ -28,6 +30,9 @@ struct Config {
+     std::wstring dxilKernels;  // [Host] DxilKernels: only these kernels (comma-separated entry names) on the DXIL route,
+                                // the rest on Vulkan; empty or * = all (for bisecting a kernel that differs in a game)
+     bool splitQueries = false; // timestamps, query resolves to readback memory and PIX markers end a kernel batch
++    unsigned dxBarrier = 1;    // [Host] DxBarrier: 1 every UAV barrier before each DXIL launch (default), 2 the pointer
++                               // heap only, 0 none; measurement only: 3 drops the model's UAV barriers, 4 its
++                               // SRV<->UAV transitions, 5 both (the output is wrong in 0 and 3-5)
+ };
+ 
+ // Once, before the first query: reads the config. The executor itself starts on the first cubin call.
+@@ -41,6 +46,7 @@ void attach(void* device);
+ struct FgScope {
+     explicit FgScope(void* list = nullptr);
+     ~FgScope();
++    void* list;
+     bool outer;
+ };
+ // Before nvngx_dlssg.dll creates a frame generation feature: its buffers start a pointer heap of their own (the DXIL
+diff --git a/fg/dlssg/host/dlssg_host.cpp b/fg/dlssg/host/dlssg_host.cpp
+index a5f5e05..32e8acc 100644
+--- a/fg/dlssg/host/dlssg_host.cpp
++++ b/fg/dlssg/host/dlssg_host.cpp
+@@ -26,8 +26,10 @@
+ #include <d3d12.h>
+ #include <setupapi.h>
+ #include <devguid.h>
++#include <vulkan/vulkan.h>
+ #include <cwchar>
+ #include <algorithm>
++#include <cmath>
+ #include <cstdarg>
+ #include <cstdint>
+ #include <cstdio>
+@@ -57,6 +59,7 @@ namespace ms {
+ template <typename F> F slot(void* obj, int i) { return reinterpret_cast<F>((*reinterpret_cast<void***>(obj))[i]); }
+ void setU(void* p, const char* n, unsigned v) { slot<void (*)(void*, const char*, unsigned)>(p, kSetU)(p, n, v); }
+ void setI(void* p, const char* n, int v) { slot<void (*)(void*, const char*, int)>(p, kSetI)(p, n, v); }
++void setF(void* p, const char* n, float v) { slot<void (*)(void*, const char*, float)>(p, kSetF)(p, n, v); }
+ void setPtr(void* p, const char* n, void* v) { slot<void (*)(void*, const char*, void*)>(p, kSetPtr)(p, n, v); }
+ NgxResult getU(void* p, const char* n, unsigned* v) { return slot<NgxResult (*)(void*, const char*, unsigned*)>(p, kGetU)(p, n, v); }
+ NgxResult getI(void* p, const char* n, int* v) { return slot<NgxResult (*)(void*, const char*, int*)>(p, kGetI)(p, n, v); }
+@@ -294,6 +297,9 @@ void setupCubin(const std::wstring& dir)
+     // heap such as Kernel_InputMvecProcessing's and Kernel_ZeroBuffer's in a game) keeps the Vulkan route either way.
+     // Ghost of Tsushima 2026-11-16: clean at 2x-6x once glsl2hlsl.py kept the scatter kernels' 64-bit sentinel 64-bit.
+     c.dxil = !_wcsicmp(iniString(L"Route", L"dxil").c_str(), L"dxil");
++    c.dxilGroups = !exact && iniUInt(L"DxilGroups", 1) != 0;
++    c.dxBarrier = iniUInt(L"DxBarrier", 1);
++    c.ptrHeapMB = iniUInt(L"PtrHeapMB", g_lite ? 128 : 256);
+     std::wstring dxc = dir + L"dxc\\dxc.exe";
+     if (GetFileAttributesW(dxc.c_str()) == INVALID_FILE_ATTRIBUTES)
+         dxc = dir + L"..\\..\\tools\\models\\bin\\dxc.exe";   // the release: d4r\tools\models\bin
+@@ -326,22 +332,25 @@ void load()
+     if (iniUInt(L"Log", 1))
+         g_log = CreateFileW((g_base + L".log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+-    // relative Next/FG paths (and the defaults) are taken from the game's executable folder
++    // relative Next/FG paths resolve next to this host DLL first, falling back to the game's executable folder
+     wchar_t exe[MAX_PATH] = {};
+     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+     std::wstring exe_path = exe;
+     std::wstring exe_dir = exe_path.substr(0, exe_path.find_last_of(L"\\/") + 1);
+     auto resolve = [&](std::wstring p) {
+         bool abs = (p.size() > 1 && p[1] == L':') || (!p.empty() && (p[0] == L'\\' || p[0] == L'/'));
+-        return abs || _wcsicmp(p.c_str(), L"none") == 0 ? p : exe_dir + p;
++        if (abs || _wcsicmp(p.c_str(), L"none") == 0) return p;
++        std::wstring local = dir + p;
++        if (GetFileAttributesW(local.c_str()) != INVALID_FILE_ATTRIBUTES) return local;
++        return exe_dir + p;
+     };
+     // default next core: d4r's shim under a name OptiScaler's nvngx.dll load hook leaves alone (dlssg-install
+     // keeps that copy in sync), else none
+     std::wstring d4r_core = exe_dir + L"d4r\\d4r_dlssg_next.dll";
+     std::wstring next = resolve(iniString(L"Next",
+         GetFileAttributesW(d4r_core.c_str()) != INVALID_FILE_ATTRIBUTES ? d4r_core.c_str() : L"none"));
+-    // d4r.ini: the game's d4r folder, or two levels above this DLL (d4r\fg\dlssg)
+-    for (std::wstring p : {exe_dir + L"d4r\\d4r.ini", dir + L"..\\..\\d4r.ini"})
++    // d4r.ini: next to this host DLL first, then the game's d4r folder, then two levels up (d4r\fg\dlssg)
++    for (std::wstring p : {dir + L"d4r.ini", exe_dir + L"d4r\\d4r.ini", dir + L"..\\..\\d4r.ini"})
+         if (g_d4rIni.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) g_d4rIni = p;
+     // Model: full (DLSS-G's full model) or lite (NVIDIA FG Lite, DLSS-G >= 310.9.16); auto: Lite on RDNA3, full on
+     // RDNA4 (as on Linux), by the GPU in the PnP tree, else by the kernel cache's generation. Each model has its DLL:
+@@ -568,17 +577,24 @@ void initFg(unsigned long long appId, const wchar_t* dataPath, void* device, uns
+ void addFgCaps(void* params)
+ {
+     if (!params || !g_fg) return;
+-    ms::setI(params, "FrameGeneration.Available", g_fgInited ? 1 : 0);
++    const int avail = (g_fgInited || g_fgEnabled) ? 1 : 0;
++    ms::setI(params, "FrameGeneration.Available", avail);
+     ms::setI(params, "FrameGeneration.NeedsUpdatedDriver", 0);
+-    ms::setI(params, "FrameGeneration.FeatureInitResult", g_fgInited ? 1 : 0);
++    ms::setI(params, "FrameGeneration.FeatureInitResult", avail);
+     ms::setU(params, "FrameGeneration.MinDriverVersionMajor", 0);
+     ms::setU(params, "FrameGeneration.MinDriverVersionMinor", 0);
+-    ms::setI(params, "FrameInterpolation.Available", g_fgInited ? 1 : 0);
++    ms::setI(params, "FrameInterpolation.Available", avail);
+     ms::setI(params, "FrameInterpolation.NeedsUpdatedDriver", 0);
+-    ms::setI(params, "FrameInterpolation.FeatureInitResult", g_fgInited ? 1 : 0);
++    ms::setI(params, "FrameInterpolation.FeatureInitResult", avail);
+     ms::setU(params, "FrameInterpolation.MinDriverVersionMajor", 0);
+     ms::setU(params, "FrameInterpolation.MinDriverVersionMinor", 0);
+-    if (!g_fgInited) return;
++    if (!g_fgInited) {
++        if (avail) {
++            unsigned published = g_mfcOverride ? g_mfcOverride : 5u;
++            ms::setU(params, "DLSSG.MultiFrameCountMax", published);
++        }
++        return;
++    }
+     using T = NgxResult (*)(void*);
+     auto pop = fn<T>(g_fg, "NVSDK_NGX_D3D12_PopulateParameters_Impl");
+     NgxResult r = pop ? pop(params) : kFail;
+@@ -748,6 +764,7 @@ EXPORT NgxResult NVSDK_NGX_D3D12_GetScratchBufferSize(unsigned int feature, cons
+         auto f = fn<T>(g_fg, "NVSDK_NGX_D3D12_GetScratchBufferSize");
+         return f ? f(feature, params, size) : kFail;
+     }
++    if (g_standalone) return (feature == kFeatureFG && g_fg) ? kNotInit : kNotFound;
+     NEXT(T, "NVSDK_NGX_D3D12_GetScratchBufferSize", feature, params, size);
+ }
+ 
+@@ -815,6 +832,18 @@ EXPORT NgxResult NVSDK_NGX_D3D12_CreateFeature(void* list, unsigned int feature,
+     load();
+     if (feature == kFeatureFG && g_fg) {
+         if (!g_fgInited) { logf("CreateFeature(FG) before dlssg init"); return kNotInit; }
++        if (params) {
++            // OptiScaler FlipMeterFG_Dx12 sets Width/Height rather than DLSSG.Width/Height.
++            unsigned gw = 0, gh = 0;
++            if ((failed(ms::getU(params, "DLSSG.Width", &gw)) || !gw) &&
++                !failed(ms::getU(params, "Width", &gw)) && gw) {
++                ms::setU(params, "DLSSG.Width", gw);
++            }
++            if ((failed(ms::getU(params, "DLSSG.Height", &gh)) || !gh) &&
++                !failed(ms::getU(params, "Height", &gh)) && gh) {
++                ms::setU(params, "DLSSG.Height", gh);
++            }
++        }
+         if (params && g_lite) {
+             // FG Lite (DLSS-G >= 310.9.16): lighter candidate blending, no DL2Net refinement pass. DLSS-G uses it only
+             // when UI recomposition is off (measured: with UserInterfaceRecompositionEnabled = 1 at create it silently
+@@ -1124,6 +1153,240 @@ struct Dumper {
+ };
+ static Dumper g_dump;
+ 
++struct EvalFixup {
++    void* p = nullptr;
++    ID3D12GraphicsCommandList* cl = nullptr;
++    static constexpr int kMaxMat = 5;
++    void* savedMat[kMaxMat] = {};
++    bool matReplaced[kMaxMat] = {};
++    static constexpr const char* kMatKeys[kMaxMat] = {
++        "DLSSG.ClipToPrevClip", "DLSSG.PrevClipToClip", "DLSSG.ClipToLensClip",
++        "DLSSG.CameraViewToClip", "DLSSG.ClipToCameraView"
++    };
++    bool scaleSaved = false;
++    float origScaleX = 0.0f, origScaleY = 0.0f;
++    bool farSaved = false;
++    float origFar = 0.0f;
++    bool menuSaved = false;
++    unsigned origMenu = 0;
++    ID3D12Resource* transitioned[3] = {};
++    int nTrans = 0;
++
++    static bool isZeroMatrix(const void* ptr) {
++        const float* f = static_cast<const float*>(ptr);
++        for (int i = 0; i < 16; ++i) {
++            if (f[i] != 0.0f) return false;
++        }
++        return true;
++    }
++
++    EvalFixup(void* params, ID3D12GraphicsCommandList* list) : p(params), cl(list) {
++        if (!p) return;
++        static float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
++        static float kProj[16] = {};
++        static float kInvProj[16] = {};
++
++        float camNear = 0.0f, camFar = 0.0f, camFov = 0.0f, camAspect = 0.0f;
++        ms::getF(p, "DLSSG.CameraNear", &camNear);
++        const bool hasFar = !failed(ms::getF(p, "DLSSG.CameraFar", &camFar));
++        ms::getF(p, "DLSSG.CameraFOV", &camFov);
++        ms::getF(p, "DLSSG.CameraAspectRatio", &camAspect);
++        unsigned depthInv = 0;
++        ms::getU(p, "DLSSG.DepthInverted", &depthInv);
++
++        if (hasFar && (!std::isfinite(camFar) || camFar <= 0.0f)) {
++            origFar = camFar;
++            farSaved = true;
++            camFar = 100000.0f;
++            ms::setF(p, "DLSSG.CameraFar", camFar);
++            static bool loggedFar = false;
++            if (!loggedFar) {
++                loggedFar = true;
++                logf("EvalFixup: replaced non-finite/zero DLSSG.CameraFar (%.4g) with %.1f", origFar, camFar);
++            }
++        }
++
++        unsigned menuDet = 0;
++        if (failed(ms::getU(p, "DLSSG.MenuDetectionEnabled", &menuDet))) {
++            ms::setU(p, "DLSSG.MenuDetectionEnabled", 0u);
++        }
++
++        const bool validProj = camNear > 0.0f && std::isfinite(camFar) && camFar > camNear &&
++                               camFov > 0.0f && camAspect > 0.0f;
++        if (validProj) {
++            const float f = 1.0f / std::tan(camFov * 0.5f);
++            const float zn = depthInv ? camFar : camNear;
++            const float zf = depthInv ? camNear : camFar;
++            const float c = zf / (zn - zf);
++            const float d = (zn * zf) / (zn - zf);
++            memset(kProj, 0, sizeof(kProj));
++            kProj[0] = f / camAspect;
++            kProj[5] = f;
++            kProj[10] = c;
++            kProj[11] = -1.0f;
++            kProj[14] = d;
++            memset(kInvProj, 0, sizeof(kInvProj));
++            kInvProj[0] = camAspect / f;
++            kInvProj[5] = 1.0f / f;
++            kInvProj[11] = 1.0f / d;
++            kInvProj[14] = -1.0f;
++            kInvProj[15] = c / d;
++        }
++
++        static bool loggedMat = false;
++        static bool loggedProj = false;
++        for (int i = 0; i < kMaxMat; ++i) {
++            void* m = nullptr;
++            if (!failed(ms::getPtr(p, kMatKeys[i], &m)) && m && isZeroMatrix(m)) {
++                savedMat[i] = m;
++                matReplaced[i] = true;
++                if (i == 3) {
++                    ms::setPtr(p, kMatKeys[i], validProj ? kProj : kIdentity);
++                    if (!loggedProj) {
++                        loggedProj = true;
++                        logf("EvalFixup: replaced zero DLSSG.CameraViewToClip (%s, near=%.4g far=%.1f fov=%.4g aspect=%.4g inv=%u)",
++                             validProj ? "analytic RH proj" : "identity", camNear, camFar, camFov, camAspect, depthInv);
++                    }
++                } else if (i == 4) {
++                    ms::setPtr(p, kMatKeys[i], validProj ? kInvProj : kIdentity);
++                } else {
++                    ms::setPtr(p, kMatKeys[i], kIdentity);
++                    if (!loggedMat) {
++                        loggedMat = true;
++                        logf("EvalFixup: replaced zero %s matrix with identity (prevents FG distortion/ghosting)",
++                             kMatKeys[i]);
++                    }
++                }
++            }
++        }
++
++        // FlipMeterFG_Dx12 sends IsRecording=1, COPY_DEST input states, pixel-unit MvecScale, and BackbufferSubrect*.
++        unsigned isRec = 0;
++        if (!cl || failed(ms::getU(p, "DLSSG.IsRecording", &isRec)) || isRec != 1) return;
++
++        unsigned mfcNow = 0, idxNow = 0;
++        ms::getU(p, "DLSSG.MultiFrameCount", &mfcNow);
++        ms::getU(p, "DLSSG.MultiFrameIndex", &idxNow);
++
++        static const char* kResKeys[3] = {"DLSSG.Depth", "DLSSG.MVecs", "DLSSG.HUDLess"};
++        ID3D12Resource* mvRes = nullptr;
++        D3D12_RESOURCE_BARRIER barriers[3] = {};
++        if (idxNow <= 1) {
++            for (int i = 0; i < 3; ++i) {
++                ID3D12Resource* r = nullptr;
++                if (failed(ms::getD3D12(p, kResKeys[i], &r)) || !r) continue;
++                if (i == 1) mvRes = r;
++                bool dup = false;
++                for (int j = 0; j < nTrans; ++j) if (transitioned[j] == r) { dup = true; break; }
++                if (dup) continue;
++                transitioned[nTrans] = r;
++                barriers[nTrans].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++                barriers[nTrans].Transition.pResource = r;
++                barriers[nTrans].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++                barriers[nTrans].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++                barriers[nTrans].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++                ++nTrans;
++            }
++            if (nTrans > 0) cl->ResourceBarrier((UINT)nTrans, barriers);
++        } else {
++            ms::getD3D12(p, "DLSSG.MVecs", &mvRes);
++        }
++
++        // DLSSG.MvecScaleX/Y from FlipMeterFG_Dx12 are already in pixel units; nvngx_dlssg.dll divides by MVecsSubrect
++        // internally. Guard against zero scale only; do NOT divide by mvW/mvH here.
++        unsigned mvW = 0, mvH = 0;
++        ms::getU(p, "DLSSG.MVecsSubrectWidth", &mvW);
++        ms::getU(p, "DLSSG.MVecsSubrectHeight", &mvH);
++        if ((!mvW || !mvH) && mvRes) {
++            D3D12_RESOURCE_DESC d = mvRes->GetDesc();
++            if (!mvW) mvW = (unsigned)d.Width;
++            if (!mvH) mvH = (unsigned)d.Height;
++        }
++        float sx = 0.0f, sy = 0.0f;
++        const bool hasSx = !failed(ms::getF(p, "DLSSG.MvecScaleX", &sx));
++        const bool hasSy = !failed(ms::getF(p, "DLSSG.MvecScaleY", &sy));
++        const float effX = (hasSx && sx != 0.0f) ? sx : 1.0f;
++        const float effY = (hasSy && sy != 0.0f) ? sy : 1.0f;
++        if ((hasSx && sx == 0.0f) || (hasSy && sy == 0.0f)) {
++            origScaleX = sx;
++            origScaleY = sy;
++            scaleSaved = true;
++            ms::setF(p, "DLSSG.MvecScaleX", effX);
++            ms::setF(p, "DLSSG.MvecScaleY", effY);
++        }
++        static int scaleLogCount = 0;
++        static float lastEffX = -1.0f, lastEffY = -1.0f;
++        if ((effX != lastEffX || effY != lastEffY) && scaleLogCount++ < 4) {
++            lastEffX = effX;
++            lastEffY = effY;
++            logf("FlipMeter MvecScale: raw %.4f,%.4f -> pass %.4f,%.4f (mv %ux%u)", sx, sy, effX, effY, mvW, mvH);
++        }
++
++        unsigned inW = 0, bbW = 0, bbH = 0, bbX = 0, bbY = 0;
++        if ((failed(ms::getU(p, "DLSSG.InputBackbufferSubrectWidth", &inW)) || !inW) &&
++            !failed(ms::getU(p, "DLSSG.BackbufferSubrectWidth", &bbW)) && bbW &&
++            !failed(ms::getU(p, "DLSSG.BackbufferSubrectHeight", &bbH)) && bbH) {
++            ms::getU(p, "DLSSG.BackbufferSubrectBaseX", &bbX);
++            ms::getU(p, "DLSSG.BackbufferSubrectBaseY", &bbY);
++            ms::setU(p, "DLSSG.InputBackbufferSubrectBaseX", bbX);
++            ms::setU(p, "DLSSG.InputBackbufferSubrectBaseY", bbY);
++            ms::setU(p, "DLSSG.InputBackbufferSubrectWidth", bbW);
++            ms::setU(p, "DLSSG.InputBackbufferSubrectHeight", bbH);
++        }
++
++        static bool loggedFm = false;
++        if (!loggedFm) {
++            loggedFm = true;
++            logf("FlipMeter direct NGX bridge active (mv %ux%u, MvecScale %.4f,%.4f -> %.4f,%.4f, barriers=%d)",
++                 mvW, mvH, sx, sy, effX, effY, nTrans);
++        }
++
++        static bool loggedSummary = false;
++        if (!loggedSummary && idxNow == 1 && mfcNow > 0) {
++            loggedSummary = true;
++            float jx = 0.0f, jy = 0.0f;
++            ms::getF(p, "DLSSG.JitterOffsetX", &jx);
++            ms::getF(p, "DLSSG.JitterOffsetY", &jy);
++            unsigned mvJit = 0, mvDil = 0, hdr = 0, rst = 0;
++            unsigned long long fid = 0;
++            ms::getU(p, "DLSSG.MvecJittered", &mvJit);
++            ms::getU(p, "DLSSG.MvecDilated", &mvDil);
++            ms::getU(p, "DLSSG.ColorBuffersHDR", &hdr);
++            ms::getU(p, "DLSSG.Reset", &rst);
++            ms::getULL(p, "DLSSG.BackbufferFrameID", &fid);
++            void* v2cPtr = nullptr;
++            ms::getPtr(p, "DLSSG.CameraViewToClip", &v2cPtr);
++            const float* v2c = static_cast<const float*>(v2cPtr);
++            logf("NGX params summary: near=%.4g far=%.1f fov=%.4g aspect=%.4g depthInv=%u mvJit=%u mvDil=%u hdr=%u jitter=(%.3f,%.3f) reset=%u fid=%llu v2c=[%.4f,%.4f,%.4f,%.4f,%.4f]",
++                 camNear, camFar, camFov, camAspect, depthInv, mvJit, mvDil, hdr, jx, jy, rst, fid,
++                 v2c ? v2c[0] : 0.0f, v2c ? v2c[5] : 0.0f, v2c ? v2c[10] : 0.0f, v2c ? v2c[11] : 0.0f, v2c ? v2c[14] : 0.0f);
++        }
++    }
++
++    ~EvalFixup() {
++        if (!p) return;
++        if (nTrans > 0 && cl) {
++            D3D12_RESOURCE_BARRIER barriers[3] = {};
++            for (int i = 0; i < nTrans; ++i) {
++                barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++                barriers[i].Transition.pResource = transitioned[i];
++                barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++                barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++                barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
++            }
++            cl->ResourceBarrier((UINT)nTrans, barriers);
++        }
++        if (farSaved) ms::setF(p, "DLSSG.CameraFar", origFar);
++        if (scaleSaved) {
++            ms::setF(p, "DLSSG.MvecScaleX", origScaleX);
++            ms::setF(p, "DLSSG.MvecScaleY", origScaleY);
++        }
++        for (int i = 0; i < kMaxMat; ++i) {
++            if (matReplaced[i]) ms::setPtr(p, kMatKeys[i], savedMat[i]);
++        }
++    }
++};
++
+ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params, void* cb)
+ {
+     using T = NgxResult (*)(void*, const NgxHandle*, void*, void*);
+@@ -1185,6 +1448,7 @@ static NgxResult evalFg(const char* name, void* list, FgHandle* h, void* params,
+     }
+     NgxResult r;
+     {
++        EvalFixup fixup(params, cl);
+         cux::FgScope scope(g_cubin ? list : nullptr);
+         r = f ? f(list, h->inner, params, cb) : kFail;
+     }
+@@ -1246,4 +1510,535 @@ EXPORT NgxResult NVSDK_NGX_D3D12_ReleaseFeature(NgxHandle* handle)
+     NEXT(T, "NVSDK_NGX_D3D12_ReleaseFeature", handle);
+ }
+ 
++// ---------------------------------------------------------------------------------------------- Vulkan NGX host
++// The D3D12 side above hosts nvngx_dlssg.dll's D3D12 feature through NGX's D3D12 exports. This is the same core
++// layer for Vulkan: feature 11 is routed to nvngx_dlssg.dll's NVSDK_NGX_VULKAN_* (the snippet's *_Init_Ext2 takes an
++// NVSDK_NGX_Parameter* init map, confirmed from its disassembly; the public host API still takes a FeatureCommonInfo
++// and passes it to the next core), other features go to the next core's Vulkan exports. The parameter maps and
++// FgHandle wrappers are shared with the D3D12 side, so handles cannot clash.
++static bool g_fgInitedVk = false;
++static VkInstance g_vkInstance = VK_NULL_HANDLE;
++static VkPhysicalDevice g_vkPd = VK_NULL_HANDLE;
++static VkDevice g_vkDevice = VK_NULL_HANDLE;
++static PFN_vkGetInstanceProcAddr g_vkGipa = nullptr;
++static PFN_vkGetDeviceProcAddr g_vkGdpa = nullptr;
++static uint64_t g_evalsVk = 0;
++
++using FnVkInitExt2 = NgxResult (*)(unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
++                                   PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, unsigned, const void*);
++using FnVkInitExt = NgxResult (*)(unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
++                                  unsigned, const void*);
++using FnVkPopDevice = NgxResult (*)(VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstanceProcAddr,
++                                    PFN_vkGetDeviceProcAddr, void*);
++using FnVkCreate = NgxResult (*)(VkCommandBuffer, unsigned, void*, NgxHandle**);
++using FnVkCreate1 = NgxResult (*)(VkDevice, VkCommandBuffer, unsigned, void*, NgxHandle**);
++using FnVkEval = NgxResult (*)(VkCommandBuffer, const NgxHandle*, void*, void*);
++using FnVkRelease = NgxResult (*)(NgxHandle*);
++using FnVkShutdown1 = NgxResult (*)(VkDevice);
++using FnVkShutdown = NgxResult (*)();
++using FnVkScratch = NgxResult (*)(unsigned, const void*, size_t*);
++using FnVkGetReq = NgxResult (*)(VkInstance, VkPhysicalDevice, const void*, void*);
++using FnVkPopParams = NgxResult (*)(void*);
++using FnVkParamList = NgxResult (*)(void**);
++using FnVkParamOne = NgxResult (*)(void*);
++using FnVkInitPublic = NgxResult (*)(unsigned long long, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice,
++                                     PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, const void*, unsigned);
++
++static void initFgVk(unsigned long long appId, const wchar_t* dataPath, VkInstance instance, VkPhysicalDevice pd,
++                     VkDevice device, PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa, unsigned sdkVersion)
++{
++    if (!g_fg || g_fgInitedVk) return;
++    g_vkInstance = instance;
++    g_vkPd = pd;
++    g_vkDevice = device;
++    g_vkGipa = gipa;
++    g_vkGdpa = gdpa;
++    Param p;
++    p.vtbl = kParamVtbl;
++    pm::setU(&p, "Minimum.Logging.Level", g_logLevel);
++    pm::setPtr(&p, "Log.Callback", reinterpret_cast<void*>(&snippetLog));
++    pm::setU(&p, "Disable.Other.Logging.Sinks", 0);
++    if (g_arch) pm::setU(&p, "Context.GPU.ArchID", g_arch);
++    NgxResult r = kFail;
++    if (auto f = fn<FnVkInitExt2>(g_fg, "NVSDK_NGX_VULKAN_Init_Ext2")) {
++        r = f(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion, &p);
++    } else if (auto f = fn<FnVkInitExt>(g_fg, "NVSDK_NGX_VULKAN_Init_Ext")) {
++        r = f(appId, dataPath, instance, pd, device, sdkVersion, &p);
++    } else {
++        logf("nvngx_dlssg.dll has no NVSDK_NGX_VULKAN_Init_Ext2/Init_Ext");
++        return;
++    }
++    g_fgInitedVk = !failed(r);
++    logf("dlssg Vulkan Init(app %llu, instance %p, pd %p, device %p, sdk 0x%x) -> 0x%08X", appId, (void*)instance,
++         (void*)pd, (void*)device, sdkVersion, r);
++    if (g_fgInitedVk) {
++        if (auto pop = fn<FnVkPopDevice>(g_fg, "NVSDK_NGX_VULKAN_PopulateDeviceParameters_Impl")) {
++            NgxResult r2 = pop(instance, pd, device, gipa, gdpa, &p);
++            logf("dlssg Vulkan PopulateDeviceParameters_Impl -> 0x%08X", r2);
++        }
++    }
++}
++
++static void shutdownFgVk(VkDevice device)
++{
++    if (!g_fgInitedVk) return;
++    NgxResult r = kFail;
++    if (auto s1 = fn<FnVkShutdown1>(g_fg, "NVSDK_NGX_VULKAN_Shutdown1"))
++        r = s1(device ? device : g_vkDevice);
++    else if (auto s0 = fn<FnVkShutdown>(g_fg, "NVSDK_NGX_VULKAN_Shutdown"))
++        r = s0();
++    g_fgInitedVk = false;
++    logf("dlssg Vulkan shutdown -> 0x%08X", r);
++}
++
++static void addFgCapsVk(void* params)
++{
++    if (!params || !g_fg) return;
++    const int avail = (g_fgInitedVk || g_fgEnabled) ? 1 : 0;
++    ms::setI(params, "FrameGeneration.Available", avail);
++    ms::setI(params, "FrameGeneration.NeedsUpdatedDriver", 0);
++    ms::setI(params, "FrameGeneration.FeatureInitResult", avail);
++    ms::setU(params, "FrameGeneration.MinDriverVersionMajor", 0);
++    ms::setU(params, "FrameGeneration.MinDriverVersionMinor", 0);
++    ms::setI(params, "FrameInterpolation.Available", avail);
++    ms::setI(params, "FrameInterpolation.NeedsUpdatedDriver", 0);
++    ms::setI(params, "FrameInterpolation.FeatureInitResult", avail);
++    ms::setU(params, "FrameInterpolation.MinDriverVersionMajor", 0);
++    ms::setU(params, "FrameInterpolation.MinDriverVersionMinor", 0);
++    if (!g_fgInitedVk) {
++        if (avail) {
++            unsigned published = g_mfcOverride ? g_mfcOverride : 5u;
++            ms::setU(params, "DLSSG.MultiFrameCountMax", published);
++        }
++        return;
++    }
++    auto pop = fn<FnVkPopParams>(g_fg, "NVSDK_NGX_VULKAN_PopulateParameters_Impl");
++    NgxResult r = pop ? pop(params) : kFail;
++    unsigned mfc = 0, model = 0;
++    ms::getU(params, "DLSSG.MultiFrameCountMax", &mfc);
++    ms::getU(params, "DLSSG.ModelVersion", &model);
++    unsigned published = 0;
++    {
++        std::lock_guard<std::mutex> l(g_lock);
++        if (!failed(r)) g_mfcSeen = std::max(g_mfcSeen, mfc);
++        published = g_mfcOverride ? g_mfcOverride : std::max(g_mfcSeen, mfc);
++    }
++    if (published && published != mfc) ms::setU(params, "DLSSG.MultiFrameCountMax", published);
++    static unsigned lastReported = ~0u, lastPublished = ~0u;
++    if (mfc != lastReported || published != lastPublished || failed(r)) {
++        lastReported = mfc;
++        lastPublished = published;
++        logf("capabilities(vulkan): dlssg PopulateParameters_Impl -> 0x%08X, MultiFrameCountMax %u (published %u), "
++             "ModelVersion %u", r, mfc, published, model);
++    }
++}
++
++static NgxResult ownParamsVk(void** params, bool caps)
++{
++    if (!params) return 0xBAD00005u;
++    auto* p = new Param;
++    p->vtbl = kParamVtbl;
++    *params = p;
++    if (caps) addFgCapsVk(p);
++    return kOk;
++}
++
++static void fgCreateFixupsVk(void* params)
++{
++    if (!params) return;
++    unsigned gw = 0, gh = 0;
++    if ((failed(ms::getU(params, "DLSSG.Width", &gw)) || !gw) && !failed(ms::getU(params, "Width", &gw)) && gw)
++        ms::setU(params, "DLSSG.Width", gw);
++    if ((failed(ms::getU(params, "DLSSG.Height", &gh)) || !gh) && !failed(ms::getU(params, "Height", &gh)) && gh)
++        ms::setU(params, "DLSSG.Height", gh);
++    if (g_lite) {
++        ms::setU(params, "DLSSG.LiteCandidateBlendingEnabled", 1);
++        ms::setU(params, "DLSSG.UserInterfaceRecompositionEnabled", 0);
++        logf("CreateFeature(Vulkan FG): Lite=1: DLSSG.LiteCandidateBlendingEnabled = 1, "
++             "UserInterfaceRecompositionEnabled = 0");
++    }
++}
++
++static PFN_vkGetDeviceProcAddr getVkGdpa(VkInstance instance, PFN_vkGetInstanceProcAddr& gipa)
++{
++    HMODULE vk = GetModuleHandleW(L"vulkan-1.dll");
++    if (!vk) vk = LoadLibraryW(L"vulkan-1.dll");
++    if (!vk) return nullptr;
++    gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(vk, "vkGetInstanceProcAddr"));
++    return (gipa && instance) ? reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(instance, "vkGetDeviceProcAddr"))
++                              : nullptr;
++}
++
++// A Vulkan game launched without the nvxrt layer still loads this DLL (OptiScaler and Streamline are present),
++// but every VK_NVX device function is null and native DLSS-G CreateFeature returns BAD00002.  Detect that once,
++// explain the launcher requirement, skip the doomed native call, and throttle the otherwise huge retry log.
++static const NgxResult kBadNvx = 0xBAD00002u;
++static std::mutex g_nvxLogLock;
++static ULONGLONG g_nvxLastLog = 0;
++static unsigned long long g_nvxFails = 0, g_nvxSuppressed = 0;
++static bool g_nvxBannerLogged = false;
++static const char* const kNvxDeviceFunctions[] = {
++    "vkCreateCuModuleNVX", "vkCreateCuFunctionNVX", "vkDestroyCuModuleNVX", "vkDestroyCuFunctionNVX",
++    "vkCmdCuLaunchKernelNVX", "vkGetImageViewHandleNVX", "vkGetImageViewHandle64NVX", "vkGetImageViewAddressNVX"
++};
++
++static int missingNvxFunctions(VkDevice device, PFN_vkGetDeviceProcAddr gdpa, char* names, size_t namesSize)
++{
++    if (!device || !gdpa)
++        return -1;
++    if (names && namesSize)
++        names[0] = 0;
++    int missing = 0;
++    for (const char* name : kNvxDeviceFunctions) {
++        if (gdpa(device, name) != nullptr)
++            continue;
++        ++missing;
++        if (names && namesSize) {
++            size_t used = strlen(names);
++            if (used + (used ? 2 : 0) + strlen(name) + 1 < namesSize) {
++                if (used)
++                    strncat(names, ", ", namesSize - used - 1);
++                strncat(names, name, namesSize - strlen(names) - 1);
++            }
++        }
++    }
++    return missing;
++}
++
++static bool nvxMissingShortCircuit(const char* call, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, unsigned w,
++                                   unsigned h)
++{
++    char names[512];
++    const int missing = missingNvxFunctions(device, gdpa, names, sizeof(names));
++    if (missing <= 0)
++        return false;
++
++    std::lock_guard<std::mutex> lock(g_nvxLogLock);
++    ++g_nvxFails;
++    const ULONGLONG now = GetTickCount64();
++    if (!g_nvxBannerLogged) {
++        g_nvxBannerLogged = true;
++        g_nvxLastLog = now;
++        logf("%s(Vulkan FG %ux%u) -> dlssg 0xBAD00002 refused by d4r host", call, w, h);
++        logf("D4R ROOT CAUSE: VkLayer_nvxrt.dll is NOT loaded - %d/8 VK_NVX device functions are missing (%s).",
++             missing, names);
++        logf("D4R 根因：VkLayer_nvxrt.dll 未加载（8 个 NVX 函数缺失）。直接双击 bg3.exe 不会带上 Vulkan 层，"
++             "DLSS-G 必然创建失败。");
++        logf("D4R 修复：关闭游戏，双击 d4r-vk\\launch_P.bat（或 launch_E.bat）启动；不要直接启动 bg3.exe。");
++        logf("D4R FIX: close the game and start it via d4r-vk\\launch_P.bat or launch_E.bat "
++             "(or run_vulkan_game_isolated.ps1 -Config P). Starting bg3.exe directly cannot load the layer.");
++        logf("D4R 说明：NVX 缺失期间跳过原生 CreateFeature；后续重复 BAD00002 失败最多每 10 秒输出一行摘要。");
++        return true;
++    }
++    if (now - g_nvxLastLog >= 10000) {
++        const unsigned long long suppressed = g_nvxSuppressed;
++        g_nvxSuppressed = 0;
++        g_nvxLastLog = now;
++        logf("D4R THROTTLE: VkLayer_nvxrt.dll is still missing; %llu CreateFeature request%s refused, %llu "
++             "suppressed since the last report. Use d4r-vk\\launch_P.bat or launch_E.bat, not bg3.exe.",
++             g_nvxFails, g_nvxFails == 1 ? "" : "s", suppressed);
++        return true;
++    }
++    ++g_nvxSuppressed;
++    return true;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_Init_Ext2(unsigned long long appId, const wchar_t* dataPath, VkInstance instance,
++                                            VkPhysicalDevice pd, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
++                                            PFN_vkGetDeviceProcAddr gdpa, unsigned sdkVersion, const void* featureInfo)
++{
++    using T = FnVkInitExt2;
++    load();
++    NgxResult r = kOk;
++    if (!g_standalone) {
++        if (auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_Init_Ext2"))
++            r = f(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion, featureInfo);
++        else {
++            logf("NVSDK_NGX_VULKAN_Init_Ext2: missing in the next core");
++            r = kFail;
++        }
++    }
++    logf("VULKAN_Init_Ext2(app %llu) -> next 0x%08X", appId, r);
++    if (!failed(r)) initFgVk(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion);
++    return r;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_Init_Ext(unsigned long long appId, const wchar_t* dataPath, VkInstance instance,
++                                           VkPhysicalDevice pd, VkDevice device, unsigned sdkVersion,
++                                           const void* featureInfo)
++{
++    using T = FnVkInitExt;
++    load();
++    NgxResult r = kOk;
++    if (!g_standalone) {
++        if (auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_Init_Ext"))
++            r = f(appId, dataPath, instance, pd, device, sdkVersion, featureInfo);
++        else {
++            logf("NVSDK_NGX_VULKAN_Init_Ext: missing in the next core");
++            r = kFail;
++        }
++    }
++    logf("VULKAN_Init_Ext(app %llu) -> next 0x%08X", appId, r);
++    if (!failed(r)) {
++        PFN_vkGetInstanceProcAddr gipa = nullptr;
++        PFN_vkGetDeviceProcAddr gdpa = getVkGdpa(instance, gipa);
++        initFgVk(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion);
++    }
++    return r;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_Init(unsigned long long appId, const wchar_t* dataPath, VkInstance instance,
++                                       VkPhysicalDevice pd, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
++                                       PFN_vkGetDeviceProcAddr gdpa, const void* featureInfo, unsigned sdkVersion)
++{
++    load();
++    NgxResult r = kOk;
++    if (!g_standalone) {
++        if (auto f = fn<FnVkInitPublic>(g_next, "NVSDK_NGX_VULKAN_Init"))
++            r = f(appId, dataPath, instance, pd, device, gipa, gdpa, featureInfo, sdkVersion);
++        else {
++            logf("NVSDK_NGX_VULKAN_Init: missing in the next core");
++            r = kFail;
++        }
++    }
++    logf("VULKAN_Init(app %llu) -> next 0x%08X", appId, r);
++    if (!failed(r)) initFgVk(appId, dataPath, instance, pd, device, gipa, gdpa, sdkVersion);
++    return r;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_PopulateDeviceParameters_Impl(VkInstance instance, VkPhysicalDevice pd,
++                                                                VkDevice device, PFN_vkGetInstanceProcAddr gipa,
++                                                                PFN_vkGetDeviceProcAddr gdpa, void* params)
++{
++    load();
++    if (g_fg)
++        if (auto f = fn<FnVkPopDevice>(g_fg, "NVSDK_NGX_VULKAN_PopulateDeviceParameters_Impl"))
++            return f(instance, pd, device, gipa, gdpa, params);
++    return kFail;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_PopulateParameters_Impl(void* params)
++{
++    using T = FnVkPopParams;
++    load();
++    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_PopulateParameters_Impl");
++    NgxResult r = f ? f(params) : kOk;
++    addFgCapsVk(params);
++    return r;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_GetParameters(void** params)
++{
++    using T = FnVkParamList;
++    load();
++    if (g_standalone) return ownParamsVk(params, true);
++    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_GetParameters");
++    NgxResult r = f ? f(params) : kFail;
++    if (!failed(r) && params) addFgCapsVk(*params);
++    return r;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_AllocateParameters(void** params)
++{
++    using T = FnVkParamList;
++    load();
++    if (g_standalone) return ownParamsVk(params, false);
++    NEXT(T, "NVSDK_NGX_VULKAN_AllocateParameters", params);
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_GetCapabilityParameters(void** params)
++{
++    using T = FnVkParamList;
++    load();
++    if (g_standalone) return ownParamsVk(params, true);
++    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_GetCapabilityParameters");
++    NgxResult r = f ? f(params) : kFail;
++    if (!failed(r) && params) addFgCapsVk(*params);
++    return r;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_DestroyParameters(void* params)
++{
++    using T = FnVkParamOne;
++    load();
++    if (g_standalone) {
++        delete static_cast<Param*>(params);
++        return kOk;
++    }
++    NEXT(T, "NVSDK_NGX_VULKAN_DestroyParameters", params);
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_GetScratchBufferSize(unsigned int feature, const void* params, size_t* size)
++{
++    using T = FnVkScratch;
++    load();
++    if (feature == kFeatureFG && g_fg) {
++        if (!g_fgInitedVk) return kNotInit;
++        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_GetScratchBufferSize");
++        return f ? f(feature, params, size) : kFail;
++    }
++    if (g_standalone) return (feature == kFeatureFG && g_fg) ? kNotInit : kNotFound;
++    NEXT(T, "NVSDK_NGX_VULKAN_GetScratchBufferSize", feature, params, size);
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_GetFeatureRequirements(VkInstance instance, VkPhysicalDevice pd,
++                                                         const void* discovery, void* requirement)
++{
++    using T = FnVkGetReq;
++    load();
++    unsigned feature = discovery ? reinterpret_cast<const unsigned int*>(discovery)[1] : 0;
++    if (feature == kFeatureFG && g_fg) {
++        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_GetFeatureRequirements");
++        NgxResult r = f ? f(instance, pd, discovery, requirement) : kFail;
++        struct Req { int supported; unsigned minArch; char os[255]; };
++        auto* q = static_cast<Req*>(requirement);
++        if (q && failed(r)) {
++            q->supported = 0;
++            q->minArch = 0x190;
++            strcpy(q->os, "10.0.0");
++            logf("GetFeatureRequirements(Vulkan FG): dlssg 0x%08X -> answered supported", r);
++            r = kOk;
++        } else if (q) {
++            logf("GetFeatureRequirements(Vulkan FG): dlssg 0x%08X supported %d minArch 0x%x os %s", r, q->supported,
++                 q->minArch, q->os);
++        }
++        return r;
++    }
++    NEXT(T, "NVSDK_NGX_VULKAN_GetFeatureRequirements", instance, pd, discovery, requirement);
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer cmd, unsigned int feature, void* params,
++                                                NgxHandle** handle)
++{
++    using T = FnVkCreate;
++    load();
++    if (feature == kFeatureFG && g_fg) {
++        if (!g_fgInitedVk) {
++            logf("CreateFeature(Vulkan FG) before dlssg Vulkan init");
++            return kNotInit;
++        }
++        unsigned w = 0, hh = 0;
++        if (params) {
++            ms::getU(params, "DLSSG.Width", &w);
++            ms::getU(params, "DLSSG.Height", &hh);
++        }
++        if (nvxMissingShortCircuit("CreateFeature", g_vkDevice, g_vkGdpa, w, hh))
++            return kBadNvx;
++        fgCreateFixupsVk(params);
++        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_CreateFeature");
++        NgxHandle* inner = nullptr;
++        NgxResult r = f ? f(cmd, feature, params, &inner) : kFail;
++        if (!failed(r) && inner && handle) {
++            auto* h = new FgHandle{{0}, inner};
++            std::lock_guard<std::mutex> l(g_lock);
++            h->pub.Id = g_nextId++;
++            g_handles[&h->pub] = h;
++            *handle = &h->pub;
++        }
++        logf("CreateFeature(Vulkan FG %ux%u) -> dlssg 0x%08X, handle id %u (inner id %u)", w, hh, r,
++             (handle && *handle) ? (*handle)->Id : 0, inner ? inner->Id : 0);
++        return r;
++    }
++    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_CreateFeature");
++    return f ? f(cmd, feature, params, handle) : kFail;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_CreateFeature1(VkDevice device, VkCommandBuffer cmd, unsigned int feature,
++                                                 void* params, NgxHandle** handle)
++{
++    using T = FnVkCreate1;
++    load();
++    if (feature == kFeatureFG && g_fg) {
++        if (!g_fgInitedVk) {
++            logf("CreateFeature1(Vulkan FG) before dlssg Vulkan init");
++            return kNotInit;
++        }
++        unsigned w = 0, hh = 0;
++        if (params) {
++            ms::getU(params, "DLSSG.Width", &w);
++            ms::getU(params, "DLSSG.Height", &hh);
++        }
++        if (nvxMissingShortCircuit("CreateFeature1", device ? device : g_vkDevice, g_vkGdpa, w, hh))
++            return kBadNvx;
++        fgCreateFixupsVk(params);
++        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_CreateFeature1");
++        NgxHandle* inner = nullptr;
++        NgxResult r = kFail;
++        if (f)
++            r = f(device, cmd, feature, params, &inner);
++        else if (auto f0 = fn<FnVkCreate>(g_fg, "NVSDK_NGX_VULKAN_CreateFeature"))
++            r = f0(cmd, feature, params, &inner);
++        if (!failed(r) && inner && handle) {
++            auto* h = new FgHandle{{0}, inner};
++            std::lock_guard<std::mutex> l(g_lock);
++            h->pub.Id = g_nextId++;
++            g_handles[&h->pub] = h;
++            *handle = &h->pub;
++        }
++        logf("CreateFeature1(Vulkan FG %ux%u) -> dlssg 0x%08X, handle id %u (inner id %u)", w, hh, r,
++             (handle && *handle) ? (*handle)->Id : 0, inner ? inner->Id : 0);
++        return r;
++    }
++    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_CreateFeature1");
++    return f ? f(device, cmd, feature, params, handle) : kFail;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmd, const NgxHandle* handle, void* params,
++                                                  void* cb)
++{
++    using T = FnVkEval;
++    load();
++    if (FgHandle* h = fgHandle(handle)) {
++        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_EvaluateFeature");
++        uint64_t n = ++g_evalsVk;
++        unsigned mfc = 0, idx = 0;
++        if (params) {
++            ms::getU(params, "DLSSG.MultiFrameCount", &mfc);
++            ms::getU(params, "DLSSG.MultiFrameIndex", &idx);
++        }
++        NgxResult r = f ? f(cmd, h->inner, params, cb) : kFail;
++        if (failed(r) || n <= 3 || (n % 10000) == 0)
++            logf("Evaluate(Vulkan FG) #%llu (%u/%u) -> 0x%08X", (unsigned long long)n, idx, mfc, r);
++        return r;
++    }
++    auto f = fn<T>(g_next, "NVSDK_NGX_VULKAN_EvaluateFeature");
++    return f ? f(cmd, handle, params, cb) : kFail;
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_ReleaseFeature(NgxHandle* handle)
++{
++    using T = FnVkRelease;
++    load();
++    if (FgHandle* h = fgHandle(handle)) {
++        {
++            std::lock_guard<std::mutex> l(g_lock);
++            g_handles.erase(handle);
++        }
++        auto f = fn<T>(g_fg, "NVSDK_NGX_VULKAN_ReleaseFeature");
++        NgxResult r = f ? f(h->inner) : kFail;
++        logf("ReleaseFeature(Vulkan FG id %u) -> dlssg 0x%08X", h->pub.Id, r);
++        delete h;
++        return r;
++    }
++    NEXT(T, "NVSDK_NGX_VULKAN_ReleaseFeature", handle);
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_Shutdown()
++{
++    using T = FnVkShutdown;
++    load();
++    shutdownFgVk(nullptr);
++    if (g_standalone) return kOk;
++    NEXT(T, "NVSDK_NGX_VULKAN_Shutdown");
++}
++
++EXPORT NgxResult NVSDK_NGX_VULKAN_Shutdown1(VkDevice device)
++{
++    using T = FnVkShutdown1;
++    load();
++    shutdownFgVk(device);
++    if (g_standalone) return kOk;
++    NEXT(T, "NVSDK_NGX_VULKAN_Shutdown1", device);
++}
++
+ BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }
